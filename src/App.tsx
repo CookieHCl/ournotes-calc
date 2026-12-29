@@ -1,0 +1,1277 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCheck,
+  Database,
+  Info,
+  KeyRound,
+  LayoutGrid,
+  Loader2,
+  Play,
+  RefreshCw,
+  Settings2,
+  Sparkles,
+  Square,
+  Zap,
+} from 'lucide-react';
+import { BoxEditorView } from './components/BoxEditorView';
+import { DeckStrip } from './components/DeckStrip';
+import { RuleDetailModal } from './components/RuleDetailModal';
+import { RuleSettingsModal } from './components/RuleSettingsModal';
+import { arenaEnginePool } from './engine/enginePool';
+import {
+  buildTheoreticalBox,
+  fetchCatalog,
+  getBandExpertSongs,
+  haneokaAssetUrl,
+  pickLocalized,
+  pullTeamData,
+  pushTeamChanges,
+  resolveActiveArena,
+  type EngineManifest,
+} from './haneoka/api';
+import {
+  computeDeckDiff,
+  computeRuleInputHash,
+  createAllDefaultRuleSettings,
+  extractDeckSnapshot,
+  makeRuleId,
+  missionKeyToCode,
+  normalizeRuleSettings,
+} from './haneoka/defaults';
+import { resolveJustWindow } from './haneoka/justSnaps';
+import { idbGet, idbSet } from './storage/db';
+import type {
+  BandId,
+  BoxChangeEntry,
+  ChangeReason,
+  DeckSnapshot,
+  HaneokaCatalog,
+  MissionKey,
+  RuleId,
+  RuleResult,
+  RuleSettings,
+  ServerId,
+  TeamDataSnapshot,
+} from './types';
+import { BAND_IDS, MISSION_ORDER, MUSIC_TYPE_META } from './types';
+
+const LS_SERVER = 'ournotes-calc:server';
+const LS_TOKEN_PREFIX = 'ournotes-calc:token:';
+const LS_SETTINGS_PREFIX = 'ournotes-calc:rules:';
+
+const REASON_SHORT: Record<ChangeReason, string> = {
+  settings: '조건 변경',
+  sync: 'Haneoka 동기화',
+  'box-edit': '카드 수정',
+  attribute: '속성 변경',
+  initial: '최초 계산',
+};
+
+const fmtNum = (n: number | undefined) =>
+  typeof n === 'number' && Number.isFinite(n) ? Math.round(n).toLocaleString('ko-KR') : '—';
+
+function loadSavedRuleSettings(server: ServerId): Record<RuleId, RuleSettings> {
+  const defaults = createAllDefaultRuleSettings();
+  try {
+    const raw = localStorage.getItem(LS_SETTINGS_PREFIX + server);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<Record<RuleId, Partial<RuleSettings>>>;
+    for (const bandId of BAND_IDS) {
+      for (const m of MISSION_ORDER) {
+        const rid = makeRuleId(bandId, m.key);
+        defaults[rid] = normalizeRuleSettings(m.key, parsed[rid]);
+      }
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return defaults;
+}
+
+function saveRuleSettings(server: ServerId, map: Record<RuleId, RuleSettings>) {
+  try {
+    localStorage.setItem(LS_SETTINGS_PREFIX + server, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export default function App() {
+  const [server, setServer] = useState<ServerId>(() => {
+    const saved = localStorage.getItem(LS_SERVER);
+    return saved === 'jp' ? 'jp' : 'intl';
+  });
+  const [activeTab, setActiveTab] = useState<'arena' | 'box'>('arena');
+
+  const [catalog, setCatalog] = useState<HaneokaCatalog | null>(null);
+  const [catalogErr, setCatalogErr] = useState<string>('');
+  const [manifest, setManifest] = useState<EngineManifest | null>(null);
+  const [bootMsg, setBootMsg] = useState('Haneoka 최신 마스터 데이터 로딩 중…');
+
+  // Attribute override: null = auto from current Arena regulation
+  const [attrOverride, setAttrOverride] = useState<number | null>(null);
+
+  // Haneoka API Token & Box state
+  const [token, setToken] = useState<string>(() => localStorage.getItem(LS_TOKEN_PREFIX + server) ?? '');
+  const [box, setBox] = useState<TeamDataSnapshot | null>(null);
+  const [hasUserBox, setHasUserBox] = useState(false);
+  const [syncStatus, setSyncStatus] = useState('');
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [pendingChanges, setPendingChanges] = useState<BoxChangeEntry[]>([]);
+
+  // Per-rule settings (15 independent configs)
+  const [ruleSettings, setRuleSettings] = useState<Record<RuleId, RuleSettings>>(() =>
+    loadSavedRuleSettings(server)
+  );
+
+  // Per-rule results & pending change reasons
+  const [results, setResults] = useState<Partial<Record<RuleId, RuleResult>>>({});
+  const [pendingReasons, setPendingReasons] = useState<Partial<Record<RuleId, ChangeReason>>>({});
+
+  // Batch run state
+  const [batchRunning, setBatchRunning] = useState(false);
+  const [batchProgress, setBatchProgress] = useState({ done: 0, total: 0, startedAt: 0, elapsedMs: 0 });
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const pendingChangesRef = useRef<BoxChangeEntry[]>([]);
+  const pushTimerRef = useRef<number | null>(null);
+  const lastFocusPullRef = useRef<number>(0);
+
+  // Active modals
+  const [editingRule, setEditingRule] = useState<{ bandId: BandId; mission: MissionKey } | null>(null);
+  const [detailRuleId, setDetailRuleId] = useState<RuleId | null>(null);
+
+  // Switch server persistence
+  const handleServerChange = (next: ServerId) => {
+    if (next === server) return;
+    batchAbortRef.current?.abort();
+    localStorage.setItem(LS_SERVER, next);
+    setServer(next);
+    setAttrOverride(null);
+    setToken(localStorage.getItem(LS_TOKEN_PREFIX + next) ?? '');
+    setRuleSettings(loadSavedRuleSettings(next));
+    setResults({});
+    setPendingReasons({});
+    setCatalog(null);
+    setBox(null);
+    setHasUserBox(false);
+    setPendingChanges([]);
+    pendingChangesRef.current = [];
+  };
+
+  const handleTokenChange = (next: string) => {
+    setToken(next);
+    localStorage.setItem(LS_TOKEN_PREFIX + server, next);
+  };
+
+  // Persist rule results to IndexedDB
+  const persistResults = useCallback(
+    async (srv: ServerId, map: Partial<Record<RuleId, RuleResult>>) => {
+      await idbSet('results', `arena-15:${srv}`, map).catch(() => {});
+    },
+    []
+  );
+
+  // Initial load: Catalog + Cached Box + Cached 15 Results + Pre-init WASM engine
+  useEffect(() => {
+    let cancelled = false;
+    setCatalogErr('');
+    setBootMsg('Haneoka 최신 마스터 데이터 로딩 중…');
+
+    (async () => {
+      try {
+        const [cat, savedResults, savedBox] = await Promise.all([
+          fetchCatalog(server),
+          idbGet<Partial<Record<RuleId, RuleResult>>>('results', `arena-15:${server}`),
+          idbGet<TeamDataSnapshot>('kv', `box:${server}`),
+        ]);
+        if (cancelled) return;
+        setCatalog(cat);
+
+        if (savedResults) {
+          // Clear any stale 'running' state left over from reload
+          const cleaned: Partial<Record<RuleId, RuleResult>> = {};
+          for (const [k, v] of Object.entries(savedResults)) {
+            if (!v) continue;
+            cleaned[k as RuleId] =
+              v.status === 'running' || v.status === 'queued'
+                ? { ...v, status: v.hits.length ? 'done' : 'idle', stageText: undefined }
+                : v;
+          }
+          setResults(cleaned);
+        }
+
+        if (savedBox && (savedBox.members.length > 0 || savedBox.revision > 0)) {
+          setBox(savedBox);
+          setHasUserBox(true);
+        } else {
+          setBox(buildTheoreticalBox(cat, server));
+          setHasUserBox(false);
+        }
+
+        // Warm up WASM pool in background
+        const mf = await arenaEnginePool.ensureReady(cat, (m) => !cancelled && setBootMsg(m));
+        if (!cancelled) {
+          setManifest(mf);
+          setBootMsg('');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setCatalogErr(err instanceof Error ? err.message : String(err));
+          setBootMsg('');
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [server]);
+
+  // Active Arena regulation info (attribute auto-extracted!)
+  const activeArena = useMemo(
+    () => (catalog ? resolveActiveArena(catalog, server) : null),
+    [catalog, server]
+  );
+
+  const effectiveMusicType = attrOverride ?? activeArena?.musicType ?? 99;
+  const musicTypeMeta = MUSIC_TYPE_META[effectiveMusicType] ?? MUSIC_TYPE_META[99];
+
+  // Pull from Haneoka API Token (detecting changed bands for diff reason)
+  const handlePullFromHaneoka = useCallback(
+    async (silent = false) => {
+      const cleanToken = token.trim();
+      if (!cleanToken || !catalog) return;
+      setSyncBusy(true);
+      if (!silent) setSyncStatus('Haneoka 계정에서 최신 박스 가져오는 중…');
+      try {
+        const fresh = await pullTeamData(server, cleanToken);
+        setBox((prev) => {
+          if (prev && hasUserBox && prev.revision !== fresh.revision) {
+            // Detect which bands changed so we tag affected rules with reason='sync'
+            const prevSnapsSig = JSON.stringify(prev.snaps);
+            const nextSnapsSig = JSON.stringify(fresh.snaps);
+            const prevPlayerSig = JSON.stringify(prev.player);
+            const nextPlayerSig = JSON.stringify(fresh.player);
+            const globalChanged = prevSnapsSig !== nextSnapsSig || prevPlayerSig !== nextPlayerSig;
+
+            setPendingReasons((rPrev) => {
+              const nextReasons = { ...rPrev };
+              for (const bid of BAND_IDS) {
+                const pm = JSON.stringify(
+                  prev.members.filter((m) => catalog.members[String(m.cardId)]?.bandId === bid)
+                );
+                const nm = JSON.stringify(
+                  fresh.members.filter((m) => catalog.members[String(m.cardId)]?.bandId === bid)
+                );
+                if (globalChanged || pm !== nm) {
+                  for (const m of MISSION_ORDER) {
+                    nextReasons[makeRuleId(bid, m.key)] = 'sync';
+                  }
+                }
+              }
+              return nextReasons;
+            });
+          }
+          return fresh;
+        });
+        setHasUserBox(true);
+        await idbSet('kv', `box:${server}`, fresh);
+        setSyncStatus(
+          `동기화 완료 (Rev #${fresh.revision} · ${new Date().toLocaleTimeString('ko-KR')})`
+        );
+      } catch (err) {
+        setSyncStatus(err instanceof Error ? err.message : String(err));
+      } finally {
+        setSyncBusy(false);
+      }
+    },
+    [token, catalog, server, hasUserBox]
+  );
+
+  // Auto-pull on initial ready if token exists, and on window visibility focus
+  useEffect(() => {
+    if (!catalog || !token.trim()) return;
+    handlePullFromHaneoka(true);
+  }, [catalog, server]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const onFocus = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!token.trim() || !catalog) return;
+      if (Date.now() - lastFocusPullRef.current < 15_000) return;
+      lastFocusPullRef.current = Date.now();
+      handlePullFromHaneoka(true);
+    };
+    document.addEventListener('visibilitychange', onFocus);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onFocus);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [token, catalog, handlePullFromHaneoka]);
+
+  // Push debounced box changes back to Haneoka
+  const flushPushChanges = useCallback(async () => {
+    const cleanToken = token.trim();
+    const queue = pendingChangesRef.current;
+    if (!cleanToken || !queue.length) return;
+    // Deduplicate by key (keep latest value)
+    const dedup = [...new Map(queue.map((c) => [c.key, c])).values()];
+    pendingChangesRef.current = [];
+    setPendingChanges([]);
+    setSyncBusy(true);
+    setSyncStatus(`Haneoka에 변경사항 ${dedup.length}건 동기화 중…`);
+    try {
+      const resp = await pushTeamChanges(server, cleanToken, dedup);
+      setBox((prev) => {
+        if (!prev) return prev;
+        const next = { ...prev, revision: resp.revision || prev.revision + 1 };
+        idbSet('kv', `box:${server}`, next).catch(() => {});
+        return next;
+      });
+      setSyncStatus(
+        `양방향 저장 완료 (Rev #${resp.revision}, ${resp.changed}건 반영 · ${new Date().toLocaleTimeString('ko-KR')})`
+      );
+    } catch (err) {
+      // Restore failed changes so user doesn't lose them
+      pendingChangesRef.current = [...dedup, ...pendingChangesRef.current];
+      setPendingChanges(pendingChangesRef.current);
+      setSyncStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSyncBusy(false);
+    }
+  }, [token, server]);
+
+  const handleApplyBoxEdits = useCallback(
+    (
+      updater: (prev: TeamDataSnapshot) => TeamDataSnapshot,
+      changes: BoxChangeEntry[],
+      affectedBand: BandId | 'all'
+    ) => {
+      setBox((prev) => {
+        if (!prev) return prev;
+        const next = updater(prev);
+        idbSet('kv', `box:${server}`, next).catch(() => {});
+        return next;
+      });
+      setHasUserBox(true);
+
+      // Mark only affected rules as box-edit dirty
+      setPendingReasons((prev) => {
+        const next = { ...prev };
+        const bands = affectedBand === 'all' ? BAND_IDS : [affectedBand];
+        for (const bid of bands) {
+          for (const m of MISSION_ORDER) {
+            next[makeRuleId(bid, m.key)] = 'box-edit';
+          }
+        }
+        return next;
+      });
+
+      if (token.trim()) {
+        pendingChangesRef.current = [...pendingChangesRef.current, ...changes];
+        setPendingChanges(pendingChangesRef.current);
+        if (pushTimerRef.current) window.clearTimeout(pushTimerRef.current);
+        pushTimerRef.current = window.setTimeout(() => {
+          flushPushChanges();
+        }, 1200);
+      }
+    },
+    [server, token, flushPushChanges]
+  );
+
+  // Compute current input hash for every one of the 15 rules (instant dirty detection!)
+  const ruleHashes = useMemo(() => {
+    const out = {} as Record<RuleId, string>;
+    if (!catalog || !box) return out;
+    const engineVersion = manifest?.modelVersion ?? 'pending';
+    const releaseId = catalog.identity.releaseId;
+
+    for (const bandId of BAND_IDS) {
+      for (const m of MISSION_ORDER) {
+        const rid = makeRuleId(bandId, m.key);
+        const cfg = ruleSettings[rid];
+        const effBox = cfg.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
+        const bandMembers = effBox.members.filter(
+          (cm) => catalog.members[String(cm.cardId)]?.bandId === bandId
+        );
+        const justRes = resolveJustWindow(catalog, bandId, cfg, effBox.snaps);
+        const customOppSig =
+          cfg.mode === 'battle' && cfg.battleSource === 'custom'
+            ? cfg.battleCustomOpponentIds.map((id) => box.teams.find((t) => t.id === id))
+            : null;
+        out[rid] = computeRuleInputHash({
+          server,
+          releaseId,
+          engineVersion,
+          bandId,
+          mission: m.key,
+          musicType: effectiveMusicType,
+          settings: cfg,
+          bandMembers,
+          snaps: effBox.snaps,
+          player: effBox.player,
+          resolvedJustMs: justRes.minimumMs,
+          customOpponentSig: customOppSig,
+        });
+      }
+    }
+    return out;
+  }, [catalog, box, manifest, ruleSettings, server, effectiveMusicType]);
+
+  const dirtyRuleIds = useMemo(() => {
+    const list: RuleId[] = [];
+    for (const bandId of BAND_IDS) {
+      for (const m of MISSION_ORDER) {
+        const rid = makeRuleId(bandId, m.key);
+        const res = results[rid];
+        const hash = ruleHashes[rid];
+        if (!res || res.status === 'error' || (hash && res.inputHash !== hash)) {
+          list.push(rid);
+        }
+      }
+    }
+    return list;
+  }, [results, ruleHashes]);
+
+  const unacknowledgedDiffCount = useMemo(
+    () =>
+      Object.values(results).filter((r) => r?.diff?.changed && !r.diff.acknowledged).length,
+    [results]
+  );
+
+  // Core runner: execute any subset (1 rule, dirty rules, or all 15 rules) in parallel!
+  const runRules = useCallback(
+    async (
+      targetIds: RuleId[],
+      overrideSettingsMap?: Record<RuleId, RuleSettings>,
+      overrideReason?: ChangeReason
+    ) => {
+      if (!catalog || !box || !targetIds.length) return;
+      batchAbortRef.current?.abort();
+      const abortCtrl = new AbortController();
+      batchAbortRef.current = abortCtrl;
+
+      setBatchRunning(true);
+      const startedAt = performance.now();
+      setBatchProgress({ done: 0, total: targetIds.length, startedAt, elapsedMs: 0 });
+
+      const timer = window.setInterval(() => {
+        setBatchProgress((p) => ({ ...p, elapsedMs: Math.round(performance.now() - p.startedAt) }));
+      }, 150);
+
+      try {
+        const mf = await arenaEnginePool.ensureReady(catalog, (msg) => setBootMsg(msg));
+        setManifest(mf);
+        setBootMsg('');
+
+        const settingsSource = overrideSettingsMap ?? ruleSettings;
+
+        // Capture previous deck snapshots BEFORE overwriting with live previews
+        const prevSnapshots = new Map<RuleId, DeckSnapshot | null>();
+        const prevMusicTypes = new Map<RuleId, number>();
+        for (const rid of targetIds) {
+          const prev = results[rid];
+          prevSnapshots.set(
+            rid,
+            prev
+              ? extractDeckSnapshot(prev.hits, prev.battleRows, settingsSource[rid].battleSort)
+              : null
+          );
+          if (prev) prevMusicTypes.set(rid, prev.musicType);
+        }
+
+        // Mark all target rules as queued
+        setResults((prev) => {
+          const next = { ...prev };
+          for (const rid of targetIds) {
+            const [bStr, mKey] = rid.split(':') as [string, MissionKey];
+            const existing = prev[rid];
+            next[rid] = {
+              ruleId: rid,
+              bandId: Number(bStr) as BandId,
+              mission: mKey,
+              musicType: effectiveMusicType,
+              inputHash: existing?.inputHash ?? '',
+              engineVersion: mf.modelVersion,
+              releaseId: catalog.identity.releaseId,
+              status: 'queued',
+              stageText: '대기 중…',
+              proven: false,
+              elapsedMs: 0,
+              hits: existing?.hits ?? [],
+              battleRows: existing?.battleRows,
+              computedAt: existing?.computedAt ?? 0,
+              diff: existing?.diff ?? null,
+            };
+          }
+          return next;
+        });
+
+        // Pre-warm charts for unique bands in parallel first (eliminates redundant downloads!)
+        const uniqueBands = [
+          ...new Set(targetIds.map((rid) => Number(rid.split(':')[0]) as BandId)),
+        ];
+        await Promise.all(
+          uniqueBands.map((bid) =>
+            arenaEnginePool.loadBandCharts(catalog, getBandExpertSongs(catalog, bid), abortCtrl.signal)
+          )
+        );
+
+        let completedCount = 0;
+
+        // Launch all target rules concurrently (pool caps concurrency at hardware workers with band affinity!)
+        await Promise.all(
+          targetIds.map(async (rid) => {
+            if (abortCtrl.signal.aborted) return;
+            const [bStr, mKey] = rid.split(':') as [string, MissionKey];
+            const bandId = Number(bStr) as BandId;
+            const cfg = settingsSource[rid];
+
+            setResults((prev) => ({
+              ...prev,
+              [rid]: { ...(prev[rid]!), status: 'running', stageText: '탐색 중…' },
+            }));
+
+            try {
+              const effBox = cfg.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
+              const bandMembers = effBox.members.filter(
+                (cm) => catalog.members[String(cm.cardId)]?.bandId === bandId
+              );
+              const justRes = resolveJustWindow(catalog, bandId, cfg, effBox.snaps);
+              const customOppSig =
+                cfg.mode === 'battle' && cfg.battleSource === 'custom'
+                  ? cfg.battleCustomOpponentIds.map((id) => box.teams.find((t) => t.id === id))
+                  : null;
+              const finalHash = computeRuleInputHash({
+                server,
+                releaseId: catalog.identity.releaseId,
+                engineVersion: mf.modelVersion,
+                bandId,
+                mission: mKey,
+                musicType: effectiveMusicType,
+                settings: cfg,
+                bandMembers,
+                snaps: effBox.snaps,
+                player: effBox.player,
+                resolvedJustMs: justRes.minimumMs,
+                customOpponentSig: customOppSig,
+              });
+
+              const out = await arenaEnginePool.solveRule(
+                catalog,
+                {
+                  ruleId: rid,
+                  bandId,
+                  mission: mKey,
+                  musicType: effectiveMusicType,
+                  regulationId: activeArena?.regulationIdsByBand[bandId] ?? null,
+                  server,
+                  settings: cfg,
+                  box,
+                },
+                {
+                  onStage: (stageText) => {
+                    setResults((prev) =>
+                      prev[rid] ? { ...prev, [rid]: { ...prev[rid]!, stageText } } : prev
+                    );
+                  },
+                  onPreview: (hits) => {
+                    setResults((prev) =>
+                      prev[rid]
+                        ? { ...prev, [rid]: { ...prev[rid]!, hits, stageText: '최적 증명 중…' } }
+                        : prev
+                    );
+                  },
+                },
+                abortCtrl.signal
+              );
+
+              const prevSnap = prevSnapshots.get(rid) ?? null;
+              const nextSnap = extractDeckSnapshot(out.hits, out.battleRows, cfg.battleSort);
+              const reason: ChangeReason =
+                overrideReason ??
+                pendingReasons[rid] ??
+                (prevMusicTypes.has(rid) && prevMusicTypes.get(rid) !== effectiveMusicType
+                  ? 'attribute'
+                  : 'settings');
+              const diff = computeDeckDiff(prevSnap, nextSnap, reason);
+
+              const finalResult: RuleResult = {
+                ruleId: rid,
+                bandId,
+                mission: mKey,
+                musicType: effectiveMusicType,
+                inputHash: finalHash,
+                engineVersion: mf.modelVersion,
+                releaseId: catalog.identity.releaseId,
+                status: 'done',
+                proven: out.proven,
+                stopReason: out.stopReason,
+                elapsedMs: out.elapsedMs,
+                hits: out.hits,
+                battleRows: out.battleRows,
+                appliedJustWindowMs: out.appliedJustWindowMs,
+                computedAt: Date.now(),
+                diff,
+              };
+
+              setResults((prev) => {
+                const next = { ...prev, [rid]: finalResult };
+                persistResults(server, next);
+                return next;
+              });
+              setPendingReasons((prev) => {
+                if (!prev[rid]) return prev;
+                const copy = { ...prev };
+                delete copy[rid];
+                return copy;
+              });
+            } catch (err) {
+              if ((err as Error)?.name === 'AbortError') {
+                setResults((prev) =>
+                  prev[rid]
+                    ? { ...prev, [rid]: { ...prev[rid]!, status: prev[rid]!.hits.length ? 'done' : 'idle', stageText: '중단됨' } }
+                    : prev
+                );
+                return;
+              }
+              setResults((prev) => ({
+                ...prev,
+                [rid]: {
+                  ...(prev[rid]!),
+                  status: 'error',
+                  stageText: undefined,
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              }));
+            } finally {
+              completedCount++;
+              setBatchProgress((p) => ({
+                ...p,
+                done: completedCount,
+                elapsedMs: Math.round(performance.now() - p.startedAt),
+              }));
+            }
+          })
+        );
+      } finally {
+        window.clearInterval(timer);
+        setBatchRunning(false);
+        if (batchAbortRef.current === abortCtrl) batchAbortRef.current = null;
+      }
+    },
+    [catalog, box, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults]
+  );
+
+  const handleStopBatch = () => {
+    batchAbortRef.current?.abort();
+    arenaEnginePool.cancelAll();
+  };
+
+  const handleSaveRuleSettings = (bandId: BandId, mission: MissionKey, nextCfg: RuleSettings, runNow: boolean) => {
+    const rid = makeRuleId(bandId, mission);
+    const updatedMap = { ...ruleSettings, [rid]: nextCfg };
+    setRuleSettings(updatedMap);
+    saveRuleSettings(server, updatedMap);
+    setPendingReasons((prev) => ({ ...prev, [rid]: 'settings' }));
+    setEditingRule(null);
+    if (runNow) {
+      runRules([rid], updatedMap, 'settings');
+    }
+  };
+
+  const handleCopySettingsToMission = (mission: MissionKey, sourceCfg: RuleSettings) => {
+    const updatedMap = { ...ruleSettings };
+    const nextReasons = { ...pendingReasons };
+    for (const bid of BAND_IDS) {
+      const rid = makeRuleId(bid, mission);
+      const existing = updatedMap[rid];
+      // Copy general/mission rules while preserving band-specific card constraints & custom rivals
+      updatedMap[rid] = {
+        ...sourceCfg,
+        leader: existing.leader,
+        requiredMembers: existing.requiredMembers,
+        excludedMembers: existing.excludedMembers,
+        bindings: existing.bindings,
+        battleCustomOpponentIds: existing.battleCustomOpponentIds,
+        chartWeights: existing.chartWeights,
+      };
+      nextReasons[rid] = 'settings';
+    }
+    setRuleSettings(updatedMap);
+    saveRuleSettings(server, updatedMap);
+    setPendingReasons(nextReasons);
+  };
+
+  const acknowledgeDiff = (rid: RuleId) => {
+    setResults((prev) => {
+      const cur = prev[rid];
+      if (!cur?.diff) return prev;
+      const next = {
+        ...prev,
+        [rid]: { ...cur, diff: { ...cur.diff, acknowledged: true } },
+      };
+      persistResults(server, next);
+      return next;
+    });
+  };
+
+  const acknowledgeAllDiffs = () => {
+    setResults((prev) => {
+      const next = { ...prev };
+      for (const [k, v] of Object.entries(prev)) {
+        if (v?.diff && !v.diff.acknowledged) {
+          next[k as RuleId] = { ...v, diff: { ...v.diff, acknowledged: true } };
+        }
+      }
+      persistResults(server, next);
+      return next;
+    });
+  };
+
+  const all15RuleIds = useMemo(
+    () => BAND_IDS.flatMap((b) => MISSION_ORDER.map((m) => makeRuleId(b, m.key))),
+    []
+  );
+
+  return (
+    <div className="app-shell">
+      {/* Sticky Top Header */}
+      <header className="top-header">
+        <div className="top-header__inner">
+          <div className="brand-group">
+            <div className="brand-mark">15</div>
+            <div>
+              <div className="brand-title">Our Notes 격주 아레나 계산기</div>
+              <div className="brand-sub">
+                <span>5밴드 × 3규칙 일괄 고속 계산</span>
+                <span>·</span>
+                <span className="tabular">{manifest ? manifest.modelVersion : 'Haneoka 최신 엔진'}</span>
+                {arenaEnginePool.workerCount > 0 && (
+                  <>
+                    <span>·</span>
+                    <span className="tabular">{arenaEnginePool.workerCount} workers</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <nav className="nav-tabs">
+            <button
+              className={`nav-tab ${activeTab === 'arena' ? 'nav-tab--active' : ''}`}
+              onClick={() => setActiveTab('arena')}
+            >
+              <LayoutGrid size={15} /> 격주 15규칙
+              {unacknowledgedDiffCount > 0 && (
+                <span className="badge badge--changed">{unacknowledgedDiffCount}</span>
+              )}
+            </button>
+            <button
+              className={`nav-tab ${activeTab === 'box' ? 'nav-tab--active' : ''}`}
+              onClick={() => setActiveTab('box')}
+            >
+              <Database size={15} /> 내 카드함 / 동기화
+              {pendingChanges.length > 0 && (
+                <span className="badge badge--changed">{pendingChanges.length}</span>
+              )}
+            </button>
+          </nav>
+
+          <div className="header-actions">
+            <div className="seg-group">
+              <button
+                type="button"
+                className={`seg-btn ${server === 'intl' ? 'seg-btn--active' : ''}`}
+                onClick={() => handleServerChange('intl')}
+              >
+                글로벌 (INTL)
+              </button>
+              <button
+                type="button"
+                className={`seg-btn ${server === 'jp' ? 'seg-btn--active' : ''}`}
+                onClick={() => handleServerChange('jp')}
+              >
+                일본 (JP)
+              </button>
+            </div>
+
+            {token.trim() ? (
+              <button
+                className="btn btn--sm"
+                disabled={syncBusy || !catalog}
+                onClick={() => handlePullFromHaneoka(false)}
+                title="Haneoka 계정과 즉시 동기화"
+              >
+                <RefreshCw size={13} className={syncBusy ? 'spin' : ''} />
+                {box?.revision ? `Rev #${box.revision}` : '동기화'}
+              </button>
+            ) : (
+              <button className="btn btn--amber btn--sm" onClick={() => setActiveTab('box')}>
+                <KeyRound size={13} /> Haneoka 토큰 연동
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <main className="main-container">
+        {catalogErr && (
+          <div className="control-ribbon" style={{ borderColor: 'rgba(244, 63, 94, 0.5)', background: 'var(--danger-bg)' }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#fecdd3', fontSize: 13 }}>
+              <AlertTriangle size={16} /> 마스터 데이터 로드 오류: {catalogErr}
+            </span>
+          </div>
+        )}
+
+        {bootMsg && (
+          <div className="control-ribbon">
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#7dd3fc' }}>
+              <Loader2 size={15} className="spin" /> {bootMsg}
+            </span>
+          </div>
+        )}
+
+        {catalog && box && activeTab === 'arena' && (
+          <>
+            {/* Top Arena Attribute + 15-Rule Batch Controls */}
+            <section className="control-ribbon">
+              <div className="attr-banner">
+                <div className="attr-pill">
+                  <span className="attr-dot" style={{ background: musicTypeMeta.color, color: musicTypeMeta.color }} />
+                  <span>
+                    {attrOverride === null ? '현재 격주 속성:' : '수동 속성:'}{' '}
+                    <strong style={{ color: musicTypeMeta.color }}>{musicTypeMeta.label}</strong>
+                  </span>
+                </div>
+
+                {activeArena?.seasonId && (
+                  <span className="badge badge--muted">
+                    시즌 {activeArena.seasonId}
+                    {activeArena.nextChangeAt
+                      ? ` · 다음 변경 ${new Date(activeArena.nextChangeAt).toLocaleString('ko-KR', {
+                          month: 'numeric',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}`
+                      : ''}
+                  </span>
+                )}
+
+                <select
+                  className="select"
+                  style={{ width: 'auto', padding: '5px 10px', fontSize: 12 }}
+                  value={attrOverride === null ? 'auto' : String(attrOverride)}
+                  onChange={(e) => {
+                    const val = e.target.value === 'auto' ? null : Number(e.target.value);
+                    setAttrOverride(val);
+                  }}
+                  title="현재 규칙 속성 자동 추출 (또는 다른 속성 미리보기)"
+                >
+                  <option value="auto">
+                    자동 (현재 규칙: {MUSIC_TYPE_META[activeArena?.musicType ?? 99]?.short ?? 'ALL'})
+                  </option>
+                  {[99, 1, 2, 3, 4, 5].map((mt) => (
+                    <option key={mt} value={mt}>
+                      수동: {MUSIC_TYPE_META[mt].label}
+                    </option>
+                  ))}
+                </select>
+
+                {!hasUserBox && (
+                  <span className="badge badge--changed" style={{ cursor: 'pointer' }} onClick={() => setActiveTab('box')}>
+                    <Info size={11} /> 토큰 미연동 (이론상 풀육성으로 표시 중 · 클릭해 연동)
+                  </span>
+                )}
+              </div>
+
+              <div className="run-controls">
+                {unacknowledgedDiffCount > 0 && (
+                  <button className="btn btn--amber btn--sm" onClick={acknowledgeAllDiffs}>
+                    <CheckCheck size={14} /> 변경 확인 ({unacknowledgedDiffCount})
+                  </button>
+                )}
+
+                {batchRunning ? (
+                  <button className="btn btn--danger btn--sm" onClick={handleStopBatch}>
+                    <Square size={13} /> 계산 중단
+                  </button>
+                ) : (
+                  <>
+                    {dirtyRuleIds.length > 0 && dirtyRuleIds.length < 15 && (
+                      <button
+                        className="btn btn--amber btn--sm"
+                        onClick={() => runRules(dirtyRuleIds)}
+                      >
+                        <Zap size={14} /> 변경된 규칙만 계산 ({dirtyRuleIds.length})
+                      </button>
+                    )}
+                    <button
+                      className="btn btn--primary"
+                      onClick={() => runRules(all15RuleIds)}
+                    >
+                      <Play size={14} /> 15규칙 전체 고속 계산
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {batchRunning && (
+                <div className="progress-bar-wrap">
+                  <div className="progress-track">
+                    <div
+                      className="progress-fill"
+                      style={{
+                        width: `${
+                          batchProgress.total > 0
+                            ? Math.max(4, Math.round((batchProgress.done / batchProgress.total) * 100))
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  <div className="progress-meta tabular">
+                    <span>
+                      진행률: {batchProgress.done} / {batchProgress.total} 규칙 완료 (병렬{' '}
+                      {arenaEnginePool.workerCount}워커 가동 중)
+                    </span>
+                    <span>경과 {(batchProgress.elapsedMs / 1000).toFixed(1)}s</span>
+                  </div>
+                </div>
+              )}
+            </section>
+
+            {/* 5x3 Matrix Header (Desktop) */}
+            <div className="matrix-header">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, color: 'var(--text-muted)', fontWeight: 700 }}>
+                5 밴드 · EXPERT 전곡
+              </div>
+              {MISSION_ORDER.map((m) => (
+                <div className="matrix-col-head" key={m.key} style={{ borderTop: `2px solid ${m.color}` }}>
+                  <span style={{ color: m.color }}>{m.label}</span>
+                  <span style={{ fontSize: 11, color: 'var(--text-dim)', fontWeight: 500 }}>
+                    ({m.key === 'just' ? 'JUST×3' : m.key === 'combo' ? 'COMBO×3' : 'LUCK×3'})
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {/* 5 Band Rows × 3 Mission Cells = 15 Independent Rules */}
+            <div className="matrix-rows">
+              {BAND_IDS.map((bandId) => {
+                const band = catalog.bands[String(bandId)];
+                const bandName = band ? pickLocalized(band.bandName, `Band ${bandId}`) : `Band ${bandId}`;
+                const songCount = getBandExpertSongs(catalog, bandId).length;
+                const todayMissions = activeArena?.activeMissionsByBand[bandId];
+
+                return (
+                  <div className="band-row" key={bandId}>
+                    {/* Band Label Card */}
+                    <div
+                      className="band-label-card"
+                      style={{ '--band-color': band?.color || '#38bdf8' } as React.CSSProperties}
+                    >
+                      <div className="band-label-top">
+                        {band?.icon && (
+                          <img className="band-icon" src={haneokaAssetUrl(band.icon)} alt="" />
+                        )}
+                        <div className="band-name">{bandName}</div>
+                      </div>
+                      <div className="band-meta">
+                        <span className="tabular">EXPERT 전곡 {songCount}곡</span>
+                        <span>공용 덱 고정</span>
+                      </div>
+                    </div>
+
+                    {/* 3 Mission Cells */}
+                    {MISSION_ORDER.map((m) => {
+                      const rid = makeRuleId(bandId, m.key);
+                      const cfg = ruleSettings[rid];
+                      const res = results[rid];
+                      const isDirty = dirtyRuleIds.includes(rid);
+                      const isRunning = res?.status === 'running' || res?.status === 'queued';
+                      const hasUnreadDiff = Boolean(res?.diff?.changed && !res.diff.acknowledged);
+                      const topHit = res?.hits?.[0];
+                      const isTodayRule =
+                        todayMissions &&
+                        todayMissions.every((code) => code === missionKeyToCode(m.key));
+
+                      const effBox =
+                        cfg.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
+                      const justSummary =
+                        m.key === 'just' && cfg.justWindowMode !== 'off'
+                          ? resolveJustWindow(catalog, bandId, cfg, effBox.snaps)
+                          : null;
+
+                      // Build compact active-settings chips
+                      const chips: { text: string; accent?: boolean }[] = [];
+                      if (cfg.mode === 'sections') {
+                        chips.push({
+                          text: `구간우선${cfg.prioritySection ? ` #${cfg.prioritySection}` : ''} (-${cfg.maxBaseLossPercent}%)`,
+                          accent: true,
+                        });
+                      } else if (cfg.mode === 'battle') {
+                        chips.push({
+                          text: `대전시뮬(${cfg.battleSource === 'tiers' ? '3단계' : '커스텀'})`,
+                          accent: true,
+                        });
+                      } else if (cfg.ranks.some((r) => r !== 1)) {
+                        chips.push({ text: `순위 ${cfg.ranks.join('/')}` });
+                      }
+                      if (justSummary && justSummary.percent > 0) {
+                        chips.push({
+                          text:
+                            cfg.justWindowUnit === 'snaps'
+                              ? `JUST 스냅 ${cfg.justWindowSnapCount}장 (+${justSummary.percent}%)`
+                              : `JUST +${justSummary.percent}%`,
+                          accent: true,
+                        });
+                      }
+                      if (m.key === 'combo' && cfg.minComboBonus > 1) {
+                        chips.push({ text: `COMBO ×${cfg.minComboBonus}`, accent: true });
+                      }
+                      if (cfg.minMissionMembers.some((v) => v > 0)) {
+                        chips.push({ text: `스킬인원 ${cfg.minMissionMembers.join('/')}` });
+                      }
+                      if (cfg.leader) chips.push({ text: '리더고정' });
+                      if (cfg.scope === 'theoretical') chips.push({ text: '이론상' });
+                      if (cfg.k > 1) chips.push({ text: `Top ${cfg.k}` });
+
+                      return (
+                        <article
+                          key={rid}
+                          className={`rule-card ${isRunning ? 'rule-card--running' : ''} ${
+                            hasUnreadDiff ? 'rule-card--changed' : isDirty && res ? 'rule-card--dirty' : ''
+                          }`}
+                        >
+                          {/* Top Row: Mission & Status Badges + Quick Actions */}
+                          <div className="rule-card__top">
+                            <div className="rule-card__badges">
+                              <span className="badge badge--muted" style={{ color: m.color }}>
+                                {m.label}
+                              </span>
+                              {isTodayRule && <span className="badge badge--info">오늘 규칙</span>}
+                              {isRunning && (
+                                <span className="badge badge--info">
+                                  <Loader2 size={10} className="spin" /> {res?.stageText || '계산 중'}
+                                </span>
+                              )}
+                              {!isRunning && res?.status === 'done' && res.proven && !isDirty && (
+                                <span className="badge badge--ok">증명</span>
+                              )}
+                              {!isRunning && isDirty && res?.hits?.length ? (
+                                <span className="badge badge--muted">재계산 필요</span>
+                              ) : null}
+                              {hasUnreadDiff && (
+                                <span className="badge badge--changed">
+                                  <Sparkles size={10} /> 덱 변경됨
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="rule-card__actions">
+                              <button
+                                className="btn btn--icon btn--xs"
+                                title="이 규칙 세부 설정"
+                                onClick={() => setEditingRule({ bandId, mission: m.key })}
+                              >
+                                <Settings2 size={14} />
+                              </button>
+                              <button
+                                className="btn btn--icon btn--xs"
+                                title="이 규칙만 재계산"
+                                disabled={batchRunning}
+                                onClick={() => runRules([rid])}
+                              >
+                                <Play size={13} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Active Rule Settings Chips */}
+                          {chips.length > 0 && (
+                            <div className="rule-card__chips">
+                              {chips.map((ch, idx) => (
+                                <span
+                                  key={idx}
+                                  className={`rule-chip ${ch.accent ? 'rule-chip--accent' : ''}`}
+                                >
+                                  {ch.text}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Error State */}
+                          {res?.status === 'error' ? (
+                            <div className="empty-rule-body" style={{ color: '#fda4af' }}>
+                              <AlertTriangle size={16} />
+                              <span>{res.error || '계산 오류'}</span>
+                            </div>
+                          ) : topHit ? (
+                            <>
+                              {/* Score + Delta + Submeta */}
+                              <div
+                                style={{ cursor: 'pointer', display: 'flex', flexDirection: 'column', gap: 6 }}
+                                onClick={() => setDetailRuleId(rid)}
+                              >
+                                <div className="rule-card__score-row">
+                                  <span className="rule-card__score tabular">
+                                    {fmtNum(topHit.score?.mean ?? topHit.key)}
+                                  </span>
+                                  {hasUnreadDiff && res?.diff && (
+                                    <span
+                                      className={`rule-card__delta tabular ${
+                                        res.diff.scoreDelta >= 0
+                                          ? 'rule-card__delta--pos'
+                                          : 'rule-card__delta--neg'
+                                      }`}
+                                    >
+                                      {res.diff.scoreDelta >= 0 ? '+' : ''}
+                                      {fmtNum(res.diff.scoreDelta)}
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="rule-card__submeta tabular">
+                                  <span>종합력 {fmtNum(topHit.power)}</span>
+                                  {res.battleRows?.[0] && (
+                                    <span>
+                                      1위 {res.battleRows[0].first.toFixed(2)}/3 · 격차{' '}
+                                      {res.battleRows[0].gap > 0 ? `-${fmtNum(res.battleRows[0].gap)}` : '0'}
+                                    </span>
+                                  )}
+                                  {res.elapsedMs > 0 && (
+                                    <span>{(res.elapsedMs / 1000).toFixed(2)}s</span>
+                                  )}
+                                </div>
+
+                                <DeckStrip
+                                  catalog={catalog}
+                                  members={topHit.members}
+                                  snaps={topHit.snaps}
+                                  diff={res.diff}
+                                  highlightDiff
+                                />
+                              </div>
+
+                              {/* Changed Deck Quick Action Bar */}
+                              {hasUnreadDiff && res.diff && (
+                                <div className="rule-card__change-bar">
+                                  <span>
+                                    사유: <strong>{REASON_SHORT[res.diff.reason]}</strong> · 교체{' '}
+                                    {res.diff.memberChanges.length}멤버 / {res.diff.snapChanges.length}스냅
+                                  </span>
+                                  <div style={{ display: 'flex', gap: 4 }}>
+                                    <button
+                                      className="btn btn--xs"
+                                      onClick={() => setDetailRuleId(rid)}
+                                    >
+                                      비교
+                                    </button>
+                                    <button
+                                      className="btn btn--amber btn--xs"
+                                      onClick={() => acknowledgeDiff(rid)}
+                                      title="변경 확인 완료"
+                                    >
+                                      <Check size={11} />
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            <div className="empty-rule-body">
+                              <span>
+                                {isRunning
+                                  ? res?.stageText || '계산 중…'
+                                  : '상단 [15규칙 전체 고속 계산] 또는 ▶ 버튼으로 계산'}
+                              </span>
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        {catalog && box && activeTab === 'box' && (
+          <BoxEditorView
+            catalog={catalog}
+            server={server}
+            token={token}
+            onTokenChange={handleTokenChange}
+            box={box}
+            isUsingTheoretical={!hasUserBox}
+            syncStatus={syncStatus}
+            syncBusy={syncBusy}
+            pendingCount={pendingChanges.length}
+            onPullNow={() => handlePullFromHaneoka(false)}
+            onPushNow={flushPushChanges}
+            onApplyBoxEdits={handleApplyBoxEdits}
+          />
+        )}
+      </main>
+
+      {/* Footer with Required Haneoka Attribution */}
+      <footer className="footer">
+        <span>
+          Team-building algorithm & data from{' '}
+          <a href="https://haneoka.org" target="_blank" rel="noreferrer">
+            Haneoka
+          </a>
+        </span>
+        <span className="tabular">
+          {catalog ? `Release ${catalog.identity.releaseId}` : ''}
+          {manifest ? ` · Engine ${manifest.modelVersion}` : ''}
+        </span>
+      </footer>
+
+      {/* Per-Rule Settings Modal */}
+      {catalog && box && editingRule && (
+        <RuleSettingsModal
+          catalog={catalog}
+          server={server}
+          bandId={editingRule.bandId}
+          mission={editingRule.mission}
+          settings={ruleSettings[makeRuleId(editingRule.bandId, editingRule.mission)]}
+          box={box}
+          onSave={(nextCfg, runNow) =>
+            handleSaveRuleSettings(editingRule.bandId, editingRule.mission, nextCfg, runNow)
+          }
+          onCopyToSameMission={(nextCfg) => handleCopySettingsToMission(editingRule.mission, nextCfg)}
+          onClose={() => setEditingRule(null)}
+        />
+      )}
+
+      {/* Rule Detail + Deck Diff Modal */}
+      {catalog && detailRuleId && results[detailRuleId] && (
+        <RuleDetailModal
+          catalog={catalog}
+          result={results[detailRuleId]!}
+          settings={ruleSettings[detailRuleId]}
+          onClose={() => setDetailRuleId(null)}
+          onAcknowledgeDiff={() => acknowledgeDiff(detailRuleId)}
+          onOpenSettings={() => {
+            const r = results[detailRuleId]!;
+            setDetailRuleId(null);
+            setEditingRule({ bandId: r.bandId, mission: r.mission });
+          }}
+          onRecalculate={() => {
+            const rid = detailRuleId;
+            setDetailRuleId(null);
+            runRules([rid]);
+          }}
+        />
+      )}
+    </div>
+  );
+}
