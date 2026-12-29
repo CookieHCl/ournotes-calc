@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   CheckCheck,
+  Cloud,
   Database,
   Info,
   KeyRound,
@@ -42,6 +43,16 @@ import {
 } from './haneoka/defaults';
 import { resolveJustWindow } from './haneoka/justSnaps';
 import { idbGet, idbSet } from './storage/db';
+import {
+  compactResultsForCloud,
+  mergeCloudPayload,
+  normalizeRepoSlug,
+  pullGitHubSync,
+  pushGitHubSync,
+  verifyGitHubRepo,
+  type CloudSyncPayload,
+  type GitHubSyncConfig,
+} from './sync/githubSync';
 import type {
   BandId,
   BoxChangeEntry,
@@ -60,6 +71,9 @@ import { BAND_IDS, MISSION_ORDER, MUSIC_TYPE_META } from './types';
 const LS_SERVER = 'ournotes-calc:server';
 const LS_TOKEN_PREFIX = 'ournotes-calc:token:';
 const LS_SETTINGS_PREFIX = 'ournotes-calc:rules:';
+const LS_SETTINGS_TIMES_PREFIX = 'ournotes-calc:rule-times:';
+const LS_GH_REPO = 'ournotes-calc:gh-repo';
+const LS_GH_TOKEN = 'ournotes-calc:gh-token';
 
 const REASON_SHORT: Record<ChangeReason, string> = {
   settings: '조건 변경',
@@ -98,6 +112,23 @@ function saveRuleSettings(server: ServerId, map: Record<RuleId, RuleSettings>) {
   }
 }
 
+function loadRuleSettingsTimes(server: ServerId): Partial<Record<RuleId, number>> {
+  try {
+    const raw = localStorage.getItem(LS_SETTINGS_TIMES_PREFIX + server);
+    return raw ? (JSON.parse(raw) as Partial<Record<RuleId, number>>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveRuleSettingsTimes(server: ServerId, map: Partial<Record<RuleId, number>>) {
+  try {
+    localStorage.setItem(LS_SETTINGS_TIMES_PREFIX + server, JSON.stringify(map));
+  } catch {
+    // ignore quota errors
+  }
+}
+
 export default function App() {
   const [server, setServer] = useState<ServerId>(() => {
     const saved = localStorage.getItem(LS_SERVER);
@@ -121,14 +152,40 @@ export default function App() {
   const [syncBusy, setSyncBusy] = useState(false);
   const [pendingChanges, setPendingChanges] = useState<BoxChangeEntry[]>([]);
 
-  // Per-rule settings (15 independent configs)
+  // Per-rule settings (15 independent configs) & timestamps
   const [ruleSettings, setRuleSettings] = useState<Record<RuleId, RuleSettings>>(() =>
     loadSavedRuleSettings(server)
+  );
+  const [ruleSettingsTimes, setRuleSettingsTimes] = useState<Partial<Record<RuleId, number>>>(() =>
+    loadRuleSettingsTimes(server)
   );
 
   // Per-rule results & pending change reasons
   const [results, setResults] = useState<Partial<Record<RuleId, RuleResult>>>({});
   const [pendingReasons, setPendingReasons] = useState<Partial<Record<RuleId, ChangeReason>>>({});
+
+  // Private GitHub Repo Sync state (15-rule settings + computed decks)
+  const [ghConfig, setGhConfig] = useState<GitHubSyncConfig>(() => ({
+    repo: localStorage.getItem(LS_GH_REPO) ?? '',
+    token: localStorage.getItem(LS_GH_TOKEN) ?? '',
+  }));
+  const [ghStatus, setGhStatus] = useState('');
+  const [ghBusy, setGhBusy] = useState(false);
+  const [ghVerifiedPrivate, setGhVerifiedPrivate] = useState<boolean | null>(null);
+  const ghShaRef = useRef<string | null>(null);
+  const ghPushTimerRef = useRef<number | null>(null);
+
+  // Always-fresh refs for safe debounced cloud sync
+  const ruleSettingsRef = useRef(ruleSettings);
+  ruleSettingsRef.current = ruleSettings;
+  const ruleSettingsTimesRef = useRef(ruleSettingsTimes);
+  ruleSettingsTimesRef.current = ruleSettingsTimes;
+  const resultsRef = useRef(results);
+  resultsRef.current = results;
+  const ghConfigRef = useRef(ghConfig);
+  ghConfigRef.current = ghConfig;
+
+  const isGhConfigured = Boolean(normalizeRepoSlug(ghConfig.repo) && ghConfig.token.trim());
 
   // Batch run state
   const [batchRunning, setBatchRunning] = useState(false);
@@ -151,6 +208,8 @@ export default function App() {
     setAttrOverride(null);
     setToken(localStorage.getItem(LS_TOKEN_PREFIX + next) ?? '');
     setRuleSettings(loadSavedRuleSettings(next));
+    setRuleSettingsTimes(loadRuleSettingsTimes(next));
+    ghShaRef.current = null;
     setResults({});
     setPendingReasons({});
     setCatalog(null);
@@ -163,6 +222,17 @@ export default function App() {
   const handleTokenChange = (next: string) => {
     setToken(next);
     localStorage.setItem(LS_TOKEN_PREFIX + server, next);
+  };
+
+  const handleGhConfigChange = (patch: Partial<GitHubSyncConfig>) => {
+    setGhConfig((prev) => {
+      const next = { ...prev, ...patch };
+      localStorage.setItem(LS_GH_REPO, next.repo);
+      localStorage.setItem(LS_GH_TOKEN, next.token);
+      return next;
+    });
+    ghShaRef.current = null;
+    setGhVerifiedPrivate(null);
   };
 
   // Persist rule results to IndexedDB
@@ -290,19 +360,137 @@ export default function App() {
     [token, catalog, server, hasUserBox]
   );
 
+  // ===== Private GitHub Repo Bidirectional Sync (15 settings + computed decks) =====
+  const handleVerifyGitHub = useCallback(async () => {
+    const cfg = ghConfigRef.current;
+    setGhBusy(true);
+    setGhStatus('Private 저장소 연결 확인 중…');
+    try {
+      const res = await verifyGitHubRepo(cfg);
+      setGhVerifiedPrivate(res.isPrivate);
+      setGhStatus(res.message);
+    } catch (err) {
+      setGhVerifiedPrivate(null);
+      setGhStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGhBusy(false);
+    }
+  }, []);
+
+  const handlePullGitHub = useCallback(
+    async (silent = false) => {
+      const cfg = ghConfigRef.current;
+      if (!normalizeRepoSlug(cfg.repo) || !cfg.token.trim()) return;
+      setGhBusy(true);
+      if (!silent) setGhStatus('Private 저장소에서 15규칙 설정·덱 결과 가져오는 중…');
+      try {
+        const remote = await pullGitHubSync(cfg, server);
+        ghShaRef.current = remote.sha;
+        if (!remote.exists || !remote.payload) {
+          setGhStatus(
+            `원격 파일(sync-${server}.json)이 아직 없습니다. 설정을 변경하거나 [지금 올리기]를 누르면 자동 생성됩니다.`
+          );
+          return;
+        }
+        const merged = mergeCloudPayload(
+          {
+            server,
+            ruleSettings: ruleSettingsRef.current,
+            ruleSettingsUpdatedAt: ruleSettingsTimesRef.current,
+            results: resultsRef.current,
+          },
+          remote.payload
+        );
+        if (merged.changedFromRemote) {
+          ruleSettingsRef.current = merged.ruleSettings;
+          ruleSettingsTimesRef.current = merged.ruleSettingsUpdatedAt;
+          resultsRef.current = merged.results;
+          setRuleSettings(merged.ruleSettings);
+          setRuleSettingsTimes(merged.ruleSettingsUpdatedAt);
+          setResults(merged.results);
+          saveRuleSettings(server, merged.ruleSettings);
+          saveRuleSettingsTimes(server, merged.ruleSettingsUpdatedAt);
+          await persistResults(server, merged.results);
+        }
+        setGhStatus(
+          `클라우드 동기화 완료 (${merged.changedFromRemote ? '최신 변경 반영' : '이미 최신'} · ${new Date().toLocaleTimeString('ko-KR')})`
+        );
+      } catch (err) {
+        setGhStatus(err instanceof Error ? err.message : String(err));
+      } finally {
+        setGhBusy(false);
+      }
+    },
+    [server, persistResults]
+  );
+
+  const handlePushGitHub = useCallback(
+    async (silent = false) => {
+      const cfg = ghConfigRef.current;
+      if (!normalizeRepoSlug(cfg.repo) || !cfg.token.trim()) return;
+      setGhBusy(true);
+      if (!silent) setGhStatus('Private 저장소에 15규칙 설정·덱 결과 저장 중…');
+      try {
+        const payload: CloudSyncPayload = {
+          schema: 'ournotes-calc-sync-v1',
+          server,
+          updatedAt: Date.now(),
+          ruleSettings: ruleSettingsRef.current,
+          ruleSettingsUpdatedAt: ruleSettingsTimesRef.current,
+          results: compactResultsForCloud(resultsRef.current),
+        };
+        const { sha, mergedPayload } = await pushGitHubSync(cfg, payload, ghShaRef.current);
+        ghShaRef.current = sha;
+        // Reflect any conflict-merged remote updates locally
+        ruleSettingsRef.current = mergedPayload.ruleSettings;
+        ruleSettingsTimesRef.current = mergedPayload.ruleSettingsUpdatedAt;
+        setRuleSettings(mergedPayload.ruleSettings);
+        setRuleSettingsTimes(mergedPayload.ruleSettingsUpdatedAt);
+        saveRuleSettings(server, mergedPayload.ruleSettings);
+        saveRuleSettingsTimes(server, mergedPayload.ruleSettingsUpdatedAt);
+        setGhStatus(
+          `Private 저장소 자동 저장 완료 (${new Date().toLocaleTimeString('ko-KR')})`
+        );
+      } catch (err) {
+        setGhStatus(err instanceof Error ? err.message : String(err));
+      } finally {
+        setGhBusy(false);
+      }
+    },
+    [server]
+  );
+
+  const scheduleGhPush = useCallback(
+    (delayMs = 1500) => {
+      const cfg = ghConfigRef.current;
+      if (!normalizeRepoSlug(cfg.repo) || !cfg.token.trim()) return;
+      if (ghPushTimerRef.current) window.clearTimeout(ghPushTimerRef.current);
+      ghPushTimerRef.current = window.setTimeout(() => {
+        handlePushGitHub(true);
+      }, delayMs);
+    },
+    [handlePushGitHub]
+  );
+
   // Auto-pull on initial ready if token exists, and on window visibility focus
   useEffect(() => {
-    if (!catalog || !token.trim()) return;
-    handlePullFromHaneoka(true);
+    if (!catalog) return;
+    if (token.trim()) handlePullFromHaneoka(true);
+    if (normalizeRepoSlug(ghConfigRef.current.repo) && ghConfigRef.current.token.trim()) {
+      handlePullGitHub(true);
+    }
   }, [catalog, server]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onFocus = () => {
       if (document.visibilityState !== 'visible') return;
-      if (!token.trim() || !catalog) return;
+      if (!catalog) return;
       if (Date.now() - lastFocusPullRef.current < 15_000) return;
       lastFocusPullRef.current = Date.now();
-      handlePullFromHaneoka(true);
+      if (token.trim()) handlePullFromHaneoka(true);
+      if (normalizeRepoSlug(ghConfigRef.current.repo) && ghConfigRef.current.token.trim()) {
+        handlePullGitHub(true);
+      }
     };
     document.addEventListener('visibilitychange', onFocus);
     window.addEventListener('focus', onFocus);
@@ -310,7 +498,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onFocus);
       window.removeEventListener('focus', onFocus);
     };
-  }, [token, catalog, handlePullFromHaneoka]);
+  }, [token, catalog, handlePullFromHaneoka, handlePullGitHub]);
 
   // Push debounced box changes back to Haneoka
   const flushPushChanges = useCallback(async () => {
@@ -620,6 +808,7 @@ export default function App() {
 
               setResults((prev) => {
                 const next = { ...prev, [rid]: finalResult };
+                resultsRef.current = next;
                 persistResults(server, next);
                 return next;
               });
@@ -661,9 +850,12 @@ export default function App() {
         window.clearInterval(timer);
         setBatchRunning(false);
         if (batchAbortRef.current === abortCtrl) batchAbortRef.current = null;
+        if (!abortCtrl.signal.aborted) {
+          scheduleGhPush(600);
+        }
       }
     },
-    [catalog, box, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults]
+    [catalog, box, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults, scheduleGhPush]
   );
 
   const handleStopBatch = () => {
@@ -673,18 +865,28 @@ export default function App() {
 
   const handleSaveRuleSettings = (bandId: BandId, mission: MissionKey, nextCfg: RuleSettings, runNow: boolean) => {
     const rid = makeRuleId(bandId, mission);
+    const now = Date.now();
     const updatedMap = { ...ruleSettings, [rid]: nextCfg };
+    const updatedTimes = { ...ruleSettingsTimes, [rid]: now };
+    ruleSettingsRef.current = updatedMap;
+    ruleSettingsTimesRef.current = updatedTimes;
     setRuleSettings(updatedMap);
+    setRuleSettingsTimes(updatedTimes);
     saveRuleSettings(server, updatedMap);
+    saveRuleSettingsTimes(server, updatedTimes);
     setPendingReasons((prev) => ({ ...prev, [rid]: 'settings' }));
     setEditingRule(null);
     if (runNow) {
       runRules([rid], updatedMap, 'settings');
+    } else {
+      scheduleGhPush(1500);
     }
   };
 
   const handleCopySettingsToMission = (mission: MissionKey, sourceCfg: RuleSettings) => {
+    const now = Date.now();
     const updatedMap = { ...ruleSettings };
+    const updatedTimes = { ...ruleSettingsTimes };
     const nextReasons = { ...pendingReasons };
     for (const bid of BAND_IDS) {
       const rid = makeRuleId(bid, mission);
@@ -699,11 +901,17 @@ export default function App() {
         battleCustomOpponentIds: existing.battleCustomOpponentIds,
         chartWeights: existing.chartWeights,
       };
+      updatedTimes[rid] = now;
       nextReasons[rid] = 'settings';
     }
+    ruleSettingsRef.current = updatedMap;
+    ruleSettingsTimesRef.current = updatedTimes;
     setRuleSettings(updatedMap);
+    setRuleSettingsTimes(updatedTimes);
     saveRuleSettings(server, updatedMap);
+    saveRuleSettingsTimes(server, updatedTimes);
     setPendingReasons(nextReasons);
+    scheduleGhPush(1500);
   };
 
   const acknowledgeDiff = (rid: RuleId) => {
@@ -714,7 +922,9 @@ export default function App() {
         ...prev,
         [rid]: { ...cur, diff: { ...cur.diff, acknowledged: true } },
       };
+      resultsRef.current = next;
       persistResults(server, next);
+      scheduleGhPush(1500);
       return next;
     });
   };
@@ -727,7 +937,9 @@ export default function App() {
           next[k as RuleId] = { ...v, diff: { ...v.diff, acknowledged: true } };
         }
       }
+      resultsRef.current = next;
       persistResults(server, next);
+      scheduleGhPush(1500);
       return next;
     });
   };
@@ -812,6 +1024,18 @@ export default function App() {
             ) : (
               <button className="btn btn--amber btn--sm" onClick={() => setActiveTab('box')}>
                 <KeyRound size={13} /> Haneoka 토큰 연동
+              </button>
+            )}
+
+            {isGhConfigured && (
+              <button
+                className="btn btn--sm"
+                disabled={ghBusy}
+                onClick={() => handlePullGitHub(false)}
+                title="GitHub Private 저장소에서 15규칙 설정·덱 결과 즉시 가져오기"
+              >
+                <Cloud size={13} color="#c084fc" />
+                {ghBusy ? '동기화 중…' : '클라우드'}
               </button>
             )}
           </div>
@@ -1217,6 +1441,14 @@ export default function App() {
             onPullNow={() => handlePullFromHaneoka(false)}
             onPushNow={flushPushChanges}
             onApplyBoxEdits={handleApplyBoxEdits}
+            ghConfig={ghConfig}
+            onGhConfigChange={handleGhConfigChange}
+            ghStatus={ghStatus}
+            ghBusy={ghBusy}
+            ghVerifiedPrivate={ghVerifiedPrivate}
+            onGhVerify={handleVerifyGitHub}
+            onGhPullNow={() => handlePullGitHub(false)}
+            onGhPushNow={() => handlePushGitHub(false)}
           />
         )}
       </main>

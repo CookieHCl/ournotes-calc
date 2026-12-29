@@ -1,7 +1,20 @@
 import React, { useMemo, useState } from 'react';
-import { CloudDownload, CloudUpload, Eye, EyeOff, KeyRound, RefreshCw, Search, Sparkles } from 'lucide-react';
+import {
+  CloudDownload,
+  CloudUpload,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
 import { haneokaAssetUrl, pickLocalized } from '../haneoka/api';
 import { getJustWindowSnapCandidates } from '../haneoka/justSnaps';
+import type { GitHubSyncConfig } from '../sync/githubSync';
 import type {
   BandId,
   BoxChangeEntry,
@@ -30,6 +43,15 @@ interface BoxEditorViewProps {
     changes: BoxChangeEntry[],
     affectedBand: BandId | 'all'
   ) => void;
+  // Private GitHub Repo Cloud Sync props
+  ghConfig: GitHubSyncConfig;
+  onGhConfigChange: (patch: Partial<GitHubSyncConfig>) => void;
+  ghStatus: string;
+  ghBusy: boolean;
+  ghVerifiedPrivate: boolean | null; // true=private ok, false=public warning, null=unverified
+  onGhVerify: () => void;
+  onGhPullNow: () => void;
+  onGhPushNow: () => void;
 }
 
 export const BoxEditorView: React.FC<BoxEditorViewProps> = ({
@@ -45,9 +67,18 @@ export const BoxEditorView: React.FC<BoxEditorViewProps> = ({
   onPullNow,
   onPushNow,
   onApplyBoxEdits,
+  ghConfig,
+  onGhConfigChange,
+  ghStatus,
+  ghBusy,
+  ghVerifiedPrivate,
+  onGhVerify,
+  onGhPullNow,
+  onGhPushNow,
 }) => {
   const [subTab, setSubTab] = useState<'members' | 'snaps' | 'bonuses'>('members');
   const [showToken, setShowToken] = useState(false);
+  const [showGhToken, setShowGhToken] = useState(false);
   const [query, setQuery] = useState('');
   const [bandFilter, setBandFilter] = useState<number>(0);
   const [ownedFilter, setOwnedFilter] = useState<'all' | 'owned' | 'unowned'>('all');
@@ -240,6 +271,96 @@ export const BoxEditorView: React.FC<BoxEditorViewProps> = ({
           </span>
           <span className="tabular">
             보유 멤버 {box.members.length}장 · 보유 스냅 {box.snaps.length}장 · 저장 팀 {box.teams.length}개
+          </span>
+        </div>
+      </div>
+
+      {/* Private GitHub Repo Sync Panel (15-Rule Settings + Calculated Decks across PC <-> Phone) */}
+      <div className="settings-section">
+        <div className="settings-section__title">
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <Lock size={15} color="#a855f7" /> PC ↔ 폰 클라우드 동기화 (Private GitHub 저장소 · 15규칙 설정 + 계산 덱)
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {ghVerifiedPrivate === true && (
+              <span className="badge badge--ok">
+                <ShieldCheck size={11} /> Private 확인됨
+              </span>
+            )}
+            {ghVerifiedPrivate === false && (
+              <span className="badge badge--danger">
+                <ShieldAlert size={11} /> Public 저장소 경고
+              </span>
+            )}
+            {!ghConfig.repo.trim() || !ghConfig.token.trim() ? (
+              <span className="badge badge--muted">미연동 (로컬 저장만 사용 중)</span>
+            ) : null}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <input
+            className="input tabular"
+            style={{ width: 260, flex: '0 1 260px' }}
+            placeholder="owner/repo (예: CookieHCl/ournotes-calc-data)"
+            value={ghConfig.repo}
+            onChange={(e) => onGhConfigChange({ repo: e.target.value })}
+          />
+          <div style={{ position: 'relative', flex: 1, minWidth: 240 }}>
+            <input
+              className="input tabular"
+              type={showGhToken ? 'text' : 'password'}
+              placeholder="github_pat_... (Fine-grained PAT · 해당 Private 저장소 Contents Read/Write 권한만)"
+              value={ghConfig.token}
+              onChange={(e) => onGhConfigChange({ token: e.target.value })}
+              style={{ paddingRight: 36 }}
+            />
+            <button
+              type="button"
+              onClick={() => setShowGhToken((v) => !v)}
+              style={{
+                position: 'absolute',
+                right: 6,
+                top: '50%',
+                transform: 'translateY(-50%)',
+                border: 'none',
+                background: 'transparent',
+                cursor: 'pointer',
+                color: 'var(--text-dim)',
+              }}
+              aria-label="GitHub 토큰 표시 전환"
+            >
+              {showGhToken ? <EyeOff size={15} /> : <Eye size={15} />}
+            </button>
+          </div>
+          <button
+            className="btn btn--sm"
+            disabled={!ghConfig.repo.trim() || !ghConfig.token.trim() || ghBusy}
+            onClick={onGhVerify}
+          >
+            연결 확인
+          </button>
+          <button
+            className="btn btn--primary btn--sm"
+            disabled={!ghConfig.repo.trim() || !ghConfig.token.trim() || ghBusy}
+            onClick={onGhPullNow}
+          >
+            <CloudDownload size={14} /> 가져오기
+          </button>
+          <button
+            className="btn btn--sm"
+            disabled={!ghConfig.repo.trim() || !ghConfig.token.trim() || ghBusy}
+            onClick={onGhPushNow}
+          >
+            <CloudUpload size={14} /> 지금 올리기
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, fontSize: 12, color: 'var(--text-dim)' }}>
+          <span>
+            {ghBusy && <RefreshCw size={12} className="spin" style={{ verticalAlign: -2, marginRight: 5 }} />}
+            {ghStatus ||
+              '15개 규칙 세부 설정과 계산된 덱 결과(sync-intl.json)만 Private 저장소에 자동 동기화됩니다. 토큰 자체는 절대 업로드되지 않습니다.'}
           </span>
         </div>
       </div>
