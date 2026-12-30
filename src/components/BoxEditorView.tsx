@@ -633,73 +633,110 @@ export const BoxEditorView: React.FC<BoxEditorViewProps> = ({
           <div className="settings-section">
             <div className="settings-section__title">밴드 아이템 레벨</div>
             <div className="box-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(175px, 1fr))' }}>
-              {Object.values(catalog.bandItems).map((bi) => {
-                const key = String(bi.bandItemId);
-                const val = box.player.bandItems[key] ?? 0;
-                return (
-                  <label key={key} className="mini-input-group" style={{ background: 'var(--bg-inset)', padding: 8, borderRadius: 8 }}>
-                    <span>{pickLocalized(bi.name, `아이템 #${bi.bandItemId}`)}</span>
-                    <input
-                      className="tabular"
-                      type="number"
-                      min={0}
-                      max={30}
-                      value={val}
-                      onChange={(e) => {
-                        const n = Math.max(0, Math.floor(Number(e.target.value) || 0));
-                        onApplyBoxEdits(
-                          (prev) => ({
-                            ...prev,
-                            player: {
-                              ...prev.player,
-                              bandItems: { ...prev.player.bandItems, [key]: n },
-                            },
-                          }),
-                          [{ key: `bi.${bi.bandItemId}`, value: n }],
-                          (bi.bandId as BandId) || 'all'
-                        );
-                      }}
-                    />
-                  </label>
-                );
-              })}
+              {Object.values(catalog.bandItems)
+                .slice()
+                .sort((a, b) => a.bandId - b.bandId || (a.displayOrder ?? 0) - (b.displayOrder ?? 0) || a.bandItemId - b.bandItemId)
+                .map((bi) => {
+                  const key = String(bi.bandItemId);
+                  const val = box.player.bandItems[key] ?? 0;
+                  return (
+                    <label key={key} className="mini-input-group" style={{ background: 'var(--bg-inset)', padding: 8, borderRadius: 8 }}>
+                      <span>{pickLocalized(bi.name, `아이템 #${bi.bandItemId}`)}</span>
+                      <input
+                        className="tabular"
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={val}
+                        onChange={(e) => {
+                          const n = Math.max(0, Math.floor(Number(e.target.value) || 0));
+                          onApplyBoxEdits(
+                            (prev) => ({
+                              ...prev,
+                              player: {
+                                ...prev.player,
+                                bandItems: { ...prev.player.bandItems, [key]: n },
+                              },
+                            }),
+                            [{ key: `bi.${bi.bandItemId}`, value: n }],
+                            (bi.bandId as BandId) || 'all'
+                          );
+                        }}
+                      />
+                    </label>
+                  );
+                })}
             </div>
           </div>
 
           <div className="settings-section">
             <div className="settings-section__title">캐릭터 랭크</div>
-            <div className="box-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))' }}>
-              {Object.values(catalog.characters).map((ch) => {
-                const key = String(ch.id);
-                const val = box.player.characterRanks[key] ?? 1;
-                return (
-                  <label key={key} className="mini-input-group" style={{ background: 'var(--bg-inset)', padding: 8, borderRadius: 8 }}>
-                    <span>{pickLocalized(ch.name, `캐릭터 #${ch.id}`)}</span>
-                    <input
-                      className="tabular"
-                      type="number"
-                      min={1}
-                      max={100}
-                      value={val}
-                      onChange={(e) => {
-                        const n = Math.max(1, Math.floor(Number(e.target.value) || 1));
-                        onApplyBoxEdits(
-                          (prev) => {
-                            const nextRanks = { ...prev.player.characterRanks, [key]: n };
-                            const total = Object.values(nextRanks).reduce((a, b) => a + b, 0);
-                            return {
-                              ...prev,
-                              player: { ...prev.player, characterRanks: nextRanks, characterTotalRank: total },
-                            };
-                          },
-                          [{ key: `cr.${ch.id}`, value: n }],
-                          'all'
-                        );
+            <div className="box-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(175px, 1fr))' }}>
+              {Object.entries(catalog.characters)
+                .map(([mapKey, ch]) => ({
+                  charId: Number(ch.characterId ?? ch.id ?? mapKey),
+                  ch,
+                }))
+                .filter(({ charId, ch }) => charId < 1000 && Boolean(ch.faceImage || ch.thumbnailImage))
+                .sort(
+                  (a, b) =>
+                    a.ch.bandId - b.ch.bandId ||
+                    (a.ch.displayOrder ?? 0) - (b.ch.displayOrder ?? 0) ||
+                    a.charId - b.charId
+                )
+                .map(({ charId, ch }) => {
+                  const key = String(charId);
+                  const val = box.player.characterRanks[key] ?? 1;
+                  const label = pickLocalized(ch.characterName ?? ch.name, `캐릭터 #${charId}`);
+                  return (
+                    <label
+                      key={key}
+                      className="mini-input-group"
+                      style={{
+                        background: 'var(--bg-inset)',
+                        padding: 8,
+                        borderRadius: 8,
+                        borderLeft: ch.colorCode ? `3px solid ${ch.colorCode}` : undefined,
                       }}
-                    />
-                  </label>
-                );
-              })}
+                    >
+                      <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        {ch.faceImage && (
+                          <img
+                            src={haneokaAssetUrl(ch.faceImage)}
+                            alt=""
+                            loading="lazy"
+                            style={{ width: 20, height: 20, borderRadius: '50%', objectFit: 'cover', flexShrink: 0 }}
+                          />
+                        )}
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {label}
+                        </span>
+                      </span>
+                      <input
+                        className="tabular"
+                        type="number"
+                        min={1}
+                        max={200}
+                        value={val}
+                        onChange={(e) => {
+                          const n = Math.max(1, Math.floor(Number(e.target.value) || 1));
+                          onApplyBoxEdits(
+                            (prev) => {
+                              const nextRanks = { ...prev.player.characterRanks, [key]: n };
+                              const total = Object.values(nextRanks).reduce((a, b) => a + b, 0);
+                              return {
+                                ...prev,
+                                player: { ...prev.player, characterRanks: nextRanks, characterTotalRank: total },
+                              };
+                            },
+                            [{ key: `cr.${charId}`, value: n }],
+                            'all'
+                          );
+                        }}
+                      />
+                    </label>
+                  );
+                })}
             </div>
           </div>
         </div>

@@ -354,11 +354,28 @@ export interface HaneokaCatalog {
   identity: { server: string; releaseId: string; sourceId: string };
   arena: Record<string, ArenaCatalog>;
   bands: Record<string, CatalogBand>;
-  characters: Record<string, { id: number; bandId: number; name?: string[]; [k: string]: unknown }>;
+  characters: Record<
+    string,
+    {
+      characterId?: number;
+      id?: number;
+      bandId: number;
+      characterName?: string[];
+      name?: string[];
+      displayOrder?: number;
+      faceImage?: string;
+      thumbnailImage?: string;
+      colorCode?: string;
+      [k: string]: unknown;
+    }
+  >;
   members: Record<string, CatalogMember>;
   snapshots: Record<string, CatalogSnap>;
   songs: Record<string, CatalogSong>;
-  bandItems: Record<string, { bandItemId: number; bandId: number; name?: string[]; effects: unknown[] }>;
+  bandItems: Record<
+    string,
+    { bandItemId: number; bandId: number; displayOrder?: number; name?: string[]; effects: unknown[] }
+  >;
   events: Record<string, unknown>;
   skills: {
     leader?: Record<string, { effects: unknown[]; categories?: unknown[] }>;

@@ -5,6 +5,7 @@ import {
   CheckCheck,
   Cloud,
   Database,
+  Download,
   Info,
   KeyRound,
   LayoutGrid,
@@ -129,6 +130,11 @@ function saveRuleSettingsTimes(server: ServerId, map: Partial<Record<RuleId, num
   }
 }
 
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
+
 export default function App() {
   const [server, setServer] = useState<ServerId>(() => {
     const saved = localStorage.getItem(LS_SERVER);
@@ -195,9 +201,31 @@ export default function App() {
   const pushTimerRef = useRef<number | null>(null);
   const lastFocusPullRef = useRef<number>(0);
 
-  // Active modals
+  // Active modals & PWA install prompt
   const [editingRule, setEditingRule] = useState<{ bandId: BandId; mission: MissionKey } | null>(null);
   const [detailRuleId, setDetailRuleId] = useState<RuleId | null>(null);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const onInstalled = () => setInstallPrompt(null);
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, []);
+
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    if (choice.outcome === 'accepted') setInstallPrompt(null);
+  };
 
   // Switch server persistence
   const handleServerChange = (next: ServerId) => {
@@ -955,7 +983,13 @@ export default function App() {
       <header className="top-header">
         <div className="top-header__inner">
           <div className="brand-group">
-            <div className="brand-mark">15</div>
+            <img
+              src={`${import.meta.env.BASE_URL}icon.svg`}
+              alt="Our Notes 격주 아레나 계산기"
+              className="brand-mark"
+              width={36}
+              height={36}
+            />
             <div>
               <div className="brand-title">Our Notes 격주 아레나 계산기</div>
               <div className="brand-sub">
@@ -1036,6 +1070,16 @@ export default function App() {
               >
                 <Cloud size={13} color="#c084fc" />
                 {ghBusy ? '동기화 중…' : '클라우드'}
+              </button>
+            )}
+
+            {installPrompt && (
+              <button
+                className="btn btn--primary btn--sm"
+                onClick={handleInstallPwa}
+                title="홈 화면에 PWA 앱으로 설치"
+              >
+                <Download size={13} /> 앱 설치
               </button>
             )}
           </div>

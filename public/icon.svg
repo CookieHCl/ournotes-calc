@@ -1,26 +1,175 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0f172a" />
-      <stop offset="100%" stop-color="#0b0e14" />
+    <linearGradient id="skyBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2547"/>
+      <stop offset="46%" stop-color="#2D315E"/>
+      <stop offset="78%" stop-color="#483D6D"/>
+      <stop offset="100%" stop-color="#272A50"/>
     </linearGradient>
-    <linearGradient id="acc" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#38bdf8" />
-      <stop offset="50%" stop-color="#a855f7" />
-      <stop offset="100%" stop-color="#f43f5e" />
+    <radialGradient id="auroraCyan" cx="84%" cy="18%" r="58%">
+      <stop offset="0%" stop-color="#5CE1F6" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#4A6AD8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#4A6AD8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="auroraRose" cx="20%" cy="84%" r="56%">
+      <stop offset="0%" stop-color="#E7A2C6" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#9A72A8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#9A72A8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="onRibbon" x1="0" y1="0.55" x2="1" y2="0.45">
+      <stop offset="0%" stop-color="#3E456B"/>
+      <stop offset="42%" stop-color="#535780"/>
+      <stop offset="74%" stop-color="#8F7AA2"/>
+      <stop offset="100%" stop-color="#DEA4C2"/>
     </linearGradient>
+    <linearGradient id="onBlueBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#4B6BD8"/>
+      <stop offset="100%" stop-color="#45C4DC"/>
+    </linearGradient>
+    <linearGradient id="beamWhite" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#DDF8FF" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="ribbonShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="20" stdDeviation="24" flood-color="#0B0E22" flood-opacity="0.55"/>
+    </filter>
+    <filter id="starGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="0" stdDeviation="14" flood-color="#7EEFFF" flood-opacity="0.88"/>
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#1E2240" flood-opacity="0.58"/>
+    </filter>
+    <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="0" stdDeviation="8" flood-color="#FFFFFF" flood-opacity="0.55"/>
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#161A34" flood-opacity="0.45"/>
+    </filter>
   </defs>
-  <rect width="512" height="512" rx="112" fill="url(#bg)" />
-  <rect x="28" y="28" width="456" height="456" rx="92" fill="none" stroke="url(#acc)" stroke-width="14" opacity="0.85" />
-  <g fill="#f8fafc" font-family="sans-serif" font-weight="800" text-anchor="middle">
-    <text x="256" y="232" font-size="136" letter-spacing="-4">15</text>
-    <text x="256" y="346" font-size="68" fill="#38bdf8" letter-spacing="4">ARENA</text>
+
+  <rect width="1024" height="1024" fill="url(#skyBg)"/>
+  <rect width="1024" height="1024" fill="url(#auroraCyan)"/>
+  <rect width="1024" height="1024" fill="url(#auroraRose)"/>
+
+  <g transform="rotate(-19 512 512)">
+    <rect x="-120" y="130" width="1280" height="7" fill="url(#beamWhite)" opacity="0.65"/>
+    <rect x="-80" y="168" width="1100" height="3" fill="#89ECFF" opacity="0.45"/>
+    <rect x="-100" y="838" width="1240" height="6" fill="url(#beamWhite)" opacity="0.52"/>
+    <rect x="60" y="874" width="960" height="3" fill="#F2B4D4" opacity="0.45"/>
   </g>
-  <g transform="translate(96, 396)">
-    <rect x="0" y="0" width="52" height="16" rx="8" fill="#3388BB" />
-    <rect x="67" y="0" width="52" height="16" rx="8" fill="#881144" />
-    <rect x="134" y="0" width="52" height="16" rx="8" fill="#FF5599" />
-    <rect x="201" y="0" width="52" height="16" rx="8" fill="#44BB88" />
-    <rect x="268" y="0" width="52" height="16" rx="8" fill="#EE9922" />
+
+  <g >
+    <g fill="#FFFFFF">
+      <circle cx="152" cy="186" r="4.5" opacity="0.85"/>
+      <circle cx="240" cy="128" r="3" opacity="0.6"/>
+      <circle cx="840" cy="150" r="5" opacity="0.9"/>
+      <circle cx="910" cy="245" r="3.5" opacity="0.7"/>
+      <circle cx="122" cy="790" r="4" opacity="0.75"/>
+      <circle cx="870" cy="785" r="4.5" opacity="0.82"/>
+      <circle cx="775" cy="882" r="3" opacity="0.6"/>
+      <path d="M 192 252 L 199 270 L 217 277 L 199 284 L 192 302 L 185 284 L 167 277 L 185 270 Z" opacity="0.88"/>
+      <path d="M 838 712 L 845 730 L 863 737 L 845 744 L 838 762 L 831 744 L 813 737 L 831 730 Z" opacity="0.82"/>
+    </g>
+
+    <g transform="rotate(-19 512 512)" filter="url(#ribbonShadow)">
+      <rect x="118" y="220" width="160" height="18" fill="#5D648F"/>
+      <rect x="330" y="218" width="290" height="18" fill="#82779E"/>
+
+      <rect x="150" y="256" width="445" height="62" fill="url(#onBlueBar)"/>
+      <rect x="595" y="274" width="38" height="44" fill="#45C4DC"/>
+
+      <path d="
+        M 145,318
+        L 618,318 L 618,284 L 744,284 L 744,316 L 864,316
+        L 864,358 L 916,358 L 916,422 L 870,422 L 870,464 L 930,464
+        L 930,524 L 882,524 L 882,566 L 910,566 L 910,612
+        L 840,612 L 840,656 L 710,656 L 710,686 L 560,686
+        L 560,722 L 420,722 L 420,750 L 240,750 L 240,720
+        L 124,720 L 124,672 L 86,672 L 86,612 L 130,612
+        L 130,564 L 72,564 L 72,492 L 116,492 L 116,440
+        L 150,440 L 150,378 L 118,378 L 118,334 L 145,334 Z"
+        fill="url(#onRibbon)"/>
+
+      <rect x="515" y="654" width="318" height="62" fill="url(#onBlueBar)"/>
+      <rect x="833" y="672" width="110" height="18" fill="#52C8E0"/>
+      <rect x="640" y="736" width="175" height="16" fill="#9A7EA8"/>
+      <rect x="195" y="772" width="175" height="16" fill="#596394"/>
+
+      <g stroke="#FFFFFF" stroke-width="4.5" opacity="0.72">
+        <line x1="88" y1="398" x2="908" y2="398"/>
+        <line x1="80" y1="454" x2="922" y2="454"/>
+        <line x1="74" y1="510" x2="924" y2="510"/>
+        <line x1="84" y1="566" x2="904" y2="566"/>
+        <line x1="96" y1="622" x2="882" y2="622"/>
+      </g>
+
+      <g>
+        <rect x="168" y="274" width="68" height="26" rx="13" fill="#3388BB" stroke="#FFFFFF" stroke-width="4.5"/>
+        <rect x="248" y="274" width="68" height="26" rx="13" fill="#881144" stroke="#FFFFFF" stroke-width="4.5"/>
+        <rect x="328" y="274" width="68" height="26" rx="13" fill="#FF7788" stroke="#FFFFFF" stroke-width="4.5"/>
+        <rect x="408" y="274" width="68" height="26" rx="13" fill="#AA22EE" stroke="#FFFFFF" stroke-width="4.5"/>
+        <rect x="488" y="274" width="68" height="26" rx="13" fill="#FFAA33" stroke="#FFFFFF" stroke-width="4.5"/>
+      </g>
+    </g>
+
+    <g transform="translate(262, 600) scale(1.42)" filter="url(#softGlow)">
+      
+<g stroke-linejoin="round" stroke-linecap="round">
+  <line x1="-26" y1="10" x2="18" y2="-22" stroke="#FFFFFF" stroke-width="9"/>
+  <line x1="-26" y1="10" x2="12" y2="38" stroke="#FFFFFF" stroke-width="8"/>
+  <g transform="translate(22,-24)">
+    <path d="M 0,-35 C 8,-17 17,-8 35,0 C 17,8 8,17 0,35 C -8,17 -17,8 -35,0 C -17,-8 -8,-17 0,-35 Z"
+          fill="#2B3252" stroke="#FFFFFF" stroke-width="8.5"/>
+    <path d="M 0,-17 C 4,-8 8,-4 17,0 C 8,4 4,8 0,17 C -4,8 -8,4 -17,0 C -8,-4 -4,-8 0,-17 Z"
+          fill="#FFFFFF"/>
+  </g>
+  <g transform="translate(-30,12)">
+    <path d="M 0,-27 C 6,-13 13,-6 27,0 C 13,6 6,13 0,27 C -6,13 -13,6 -27,0 C -13,-6 -6,-13 0,-27 Z"
+          fill="#2B3252" stroke="#FFFFFF" stroke-width="7.5"/>
+    <path d="M 0,-12.5 C 3,-6 6,-3 12.5,0 C 6,3 3,6 0,12.5 C -3,6 -6,3 -12.5,0 C -6,-3 -3,-6 0,-12.5 Z"
+          fill="#FFFFFF"/>
+  </g>
+  <g transform="translate(14,40)">
+    <path d="M 0,-22 C 5,-11 11,-5 22,0 C 11,5 5,11 0,22 C -5,11 -11,5 -22,0 C -11,-5 -5,-11 0,-22 Z"
+          fill="#2B3252" stroke="#FFFFFF" stroke-width="6.5"/>
+    <path d="M 0,-9.5 C 2,-4.5 4.5,-2 9.5,0 C 4.5,2 2,4.5 0,9.5 C -2,4.5 -4.5,2 -9.5,0 C -4.5,-2 -2,-4.5 0,-9.5 Z"
+          fill="#FFFFFF"/>
+  </g>
+</g>
+
+    </g>
+    <g transform="translate(760, 424) scale(1.38)" filter="url(#softGlow)">
+      
+<g stroke-linejoin="round" stroke-linecap="round">
+  <g fill="#2B3252" stroke="#FFFFFF" stroke-width="10">
+    <path d="M 0,-8 C -18,-18 -34,-34 -24,-50 C -15,-62 -2,-56 0,-46 C 2,-56 15,-62 24,-50 C 34,-34 18,-18 0,-8 Z" transform="rotate(0)"/>
+    <path d="M 0,-8 C -18,-18 -34,-34 -24,-50 C -15,-62 -2,-56 0,-46 C 2,-56 15,-62 24,-50 C 34,-34 18,-18 0,-8 Z" transform="rotate(90)"/>
+    <path d="M 0,-8 C -18,-18 -34,-34 -24,-50 C -15,-62 -2,-56 0,-46 C 2,-56 15,-62 24,-50 C 34,-34 18,-18 0,-8 Z" transform="rotate(180)"/>
+    <path d="M 0,-8 C -18,-18 -34,-34 -24,-50 C -15,-62 -2,-56 0,-46 C 2,-56 15,-62 24,-50 C 34,-34 18,-18 0,-8 Z" transform="rotate(270)"/>
+  </g>
+  <g fill="#FFFFFF">
+    <path d="M 0,-12 C -14,-20 -26,-33 -18,-45 C -12,-53 -3,-48 0,-41 C 3,-48 12,-53 18,-45 C 26,-33 14,-20 0,-12 Z" transform="rotate(0)"/>
+    <path d="M 0,-12 C -14,-20 -26,-33 -18,-45 C -12,-53 -3,-48 0,-41 C 3,-48 12,-53 18,-45 C 26,-33 14,-20 0,-12 Z" transform="rotate(90)"/>
+    <path d="M 0,-12 C -14,-20 -26,-33 -18,-45 C -12,-53 -3,-48 0,-41 C 3,-48 12,-53 18,-45 C 26,-33 14,-20 0,-12 Z" transform="rotate(180)"/>
+    <path d="M 0,-12 C -14,-20 -26,-33 -18,-45 C -12,-53 -3,-48 0,-41 C 3,-48 12,-53 18,-45 C 26,-33 14,-20 0,-12 Z" transform="rotate(270)"/>
+  </g>
+  <path d="M 0,-28 C 6.5,-13 13,-6.5 28,0 C 13,6.5 6.5,13 0,28 C -6.5,13 -13,6.5 -28,0 C -13,-6.5 -6.5,-13 0,-28 Z"
+        fill="#2B3252"/>
+  <path d="M 0,-17 C 4,-8 8,-4 17,0 C 8,4 4,8 0,17 C -4,8 -8,4 -17,0 C -8,-4 -4,-8 0,-17 Z"
+        fill="#FFFFFF"/>
+</g>
+
+    </g>
+    <g transform="translate(512, 512) scale(2.48)" filter="url(#starGlow)">
+      
+<g stroke-linejoin="round" stroke-linecap="round">
+  <polygon points="-56,-56 -32,-48 -48,-32" fill="#FFFFFF"/>
+  <polygon points="56,-56 48,-32 32,-48" fill="#FFFFFF"/>
+  <polygon points="-56,56 -48,32 -32,48" fill="#FFFFFF"/>
+  <polygon points="56,56 32,48 48,32" fill="#FFFFFF"/>
+  <path d="M 0,-56 C 11,-27 27,-11 56,0 C 27,11 11,27 0,56 C -11,27 -27,11 -56,0 C -27,-11 -11,-27 0,-56 Z"
+        fill="none" stroke="#FFFFFF" stroke-width="10.5"/>
+  <path d="M 0,-28 C 6,-13 13,-6 28,0 C 13,6 6,13 0,28 C -6,13 -13,6 -28,0 C -13,-6 -6,-13 0,-28 Z"
+        fill="#FFFFFF"/>
+</g>
+
+    </g>
   </g>
 </svg>
