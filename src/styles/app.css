@@ -452,6 +452,18 @@ textarea {
   border-color: rgba(148, 163, 184, 0.4);
 }
 
+.rule-card--adopted {
+  border: 1.5px solid rgba(45, 212, 191, 0.55);
+  background: linear-gradient(180deg, rgba(45, 212, 191, 0.08) 0%, var(--bg-card) 42%);
+  box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.18);
+}
+
+.badge--adopted {
+  background: rgba(45, 212, 191, 0.14);
+  color: #5eead4;
+  border: 1px solid rgba(45, 212, 191, 0.38);
+}
+
 /* Unmistakable Changed-Deck Highlight */
 .rule-card--changed {
   border: 1.5px solid var(--changed);
@@ -685,6 +697,12 @@ textarea {
   border-color: rgba(148, 163, 184, 0.15);
 }
 
+.sweep-strip--adopted {
+  background: rgba(45, 212, 191, 0.1);
+  border-color: rgba(45, 212, 191, 0.32);
+  color: #ccfbf1;
+}
+
 .sweep-strip__text {
   font-size: 11px;
   color: #e2e8f0;
@@ -724,6 +742,12 @@ textarea {
 
 .sweep-row--dominated {
   opacity: 0.68;
+}
+
+.sweep-row--adopted {
+  border-color: rgba(45, 212, 191, 0.68);
+  background: linear-gradient(90deg, rgba(45, 212, 191, 0.11) 0%, var(--bg-inset) 55%);
+  box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.25);
 }
 
 .sweep-row--active {

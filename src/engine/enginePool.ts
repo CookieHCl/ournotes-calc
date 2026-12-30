@@ -14,6 +14,7 @@ import {
   buildStage1LuckBranches,
   deckCanonicalId,
   finalizeParetoSweepEntries,
+  type PreviousDeckCurrentEval,
   type RawSweepCandidate,
   type SweepBranchSpec,
 } from '../haneoka/gekisoSweep';
@@ -111,6 +112,7 @@ export interface SolveSweepOutput {
   baseSectionMetrics: [number, number, number];
   sweepEntries: SweepDeckEntry[];
   sweepElapsedMs: number;
+  previousDeckEval?: PreviousDeckCurrentEval | null;
 }
 
 export class ArenaEnginePool {
@@ -1228,6 +1230,11 @@ export class ArenaEnginePool {
         baseSectionMetrics: [number, number, number];
         sweepEntries: SweepDeckEntry[];
       }) => void;
+      previousSelectedDeck?: {
+        id: string;
+        members: string[];
+        snaps: (string | null)[];
+      } | null;
     } = {},
     signal?: AbortSignal
   ): Promise<SolveSweepOutput> {
@@ -1289,6 +1296,10 @@ export class ArenaEnginePool {
     interface CollectedDeck {
       label: string;
       kind: SweepDeckEntry['kind'];
+      intentCount?: number;
+      intentLuckGP?: { g: number; p: number };
+      intentSectionCap?: number;
+      originRank?: number;
       members: string[];
       snaps: (string | null)[];
       power: number;
@@ -1362,6 +1373,10 @@ export class ArenaEnginePool {
         rawCandidates.push({
           label: c.label,
           kind: c.kind,
+          intentCount: c.intentCount,
+          intentLuckGP: c.intentLuckGP,
+          intentSectionCap: c.intentSectionCap,
+          originRank: c.originRank,
           members: c.members,
           snaps: c.snaps,
           power: ev.power || c.power,
@@ -1470,6 +1485,10 @@ export class ArenaEnginePool {
             recordAndStreamDeck({
               label: task.label,
               kind: task.kind,
+              intentCount: task.countTarget,
+              intentLuckGP: task.luckTarget
+                ? { g: task.luckTarget.g, p: task.luckTarget.p }
+                : undefined,
               members: [...bestHit.members],
               snaps: [...bestHit.snaps],
               power: bestHit.power,
@@ -1504,6 +1523,25 @@ export class ArenaEnginePool {
           return '다목적 (카드교체)';
         default:
           return '다목적 후보';
+      }
+    };
+
+    const originRank = (origin?: string): number => {
+      switch (origin) {
+        case 'specialist':
+          return 0;
+        case 'balanced':
+          return 1;
+        case 'mix':
+          return 2;
+        case 'lineup':
+        case 'leader':
+          return 3;
+        case 'exchange':
+        case 'nearby':
+          return 4;
+        default:
+          return 5;
       }
     };
 
@@ -1644,6 +1682,7 @@ export class ArenaEnginePool {
             recordAndStreamDeck({
               label: originLabel(item.cand.origin),
               kind: 'candidates',
+              originRank: originRank(item.cand.origin),
               members: [...item.cand.members],
               snaps: [...item.cand.snaps],
               power: item.cand.power ?? 0,
@@ -1716,6 +1755,7 @@ export class ArenaEnginePool {
               recordAndStreamDeck({
                 label: `구간최적 (≤${capDisplay}%)`,
                 kind: 'sections',
+                intentSectionCap: capDisplay,
                 members: [...hit.members],
                 snaps: [...hit.snaps],
                 power: hit.power,
@@ -1768,6 +1808,7 @@ export class ArenaEnginePool {
                 recordAndStreamDeck({
                   label: `구간최적 (≤${capDisplay}%)`,
                   kind: 'sections',
+                  intentSectionCap: capDisplay,
                   members: [...hit.members],
                   snaps: [...hit.snaps],
                   power: hit.power,
@@ -1825,6 +1866,52 @@ export class ArenaEnginePool {
 
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
+    // If the user had adopted a non-base Pareto deck and it wasn't among the swept candidates,
+    // evaluate it once under the CURRENT box & CURRENT attribute so dominance testing is exact!
+    let previousDeckEval: PreviousDeckCurrentEval | null = null;
+    const prevSel = callbacks.previousSelectedDeck;
+    if (prevSel && prevSel.members.length === 5 && !signal?.aborted) {
+      const existingEval = evalMap.get(prevSel.id);
+      if (existingEval) {
+        previousDeckEval = {
+          score: existingEval.score,
+          power: existingEval.power,
+          sectionMetric: existingEval.sectionMetric,
+          sectionMetrics: existingEval.sectionMetrics,
+        };
+      } else {
+        const snapKeySet = new Set(effectiveBox.snaps.map((s) => s.key));
+        const allMembersExist = prevSel.members.every((mk) => boxMemberMap.has(mk));
+        const allSnapsExist = prevSel.snaps.every((sk) => sk === null || snapKeySet.has(sk));
+        if (allMembersExist && allSnapsExist) {
+          try {
+            const ev = await this.evaluateTeamBreakdown(
+              catalog,
+              input,
+              loadedCharts,
+              repCharts,
+              rep.weights,
+              prevSel.members,
+              prevSel.snaps,
+              undefined,
+              signal
+            );
+            previousDeckEval = {
+              score: ev.score,
+              power: ev.power,
+              sectionMetric: ev.sectionMetric,
+              sectionMetrics: ev.sectionMetrics,
+            };
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError') throw err;
+            previousDeckEval = null;
+          }
+        }
+      }
+    }
+
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
     const finalSnap = buildCurrentSnapshot();
 
     return {
@@ -1832,6 +1919,7 @@ export class ArenaEnginePool {
       baseSectionMetrics: finalSnap?.baseSectionMetrics ?? [0, 0, 0],
       sweepEntries: finalSnap?.sweepEntries ?? [],
       sweepElapsedMs: Math.round(performance.now() - t0),
+      previousDeckEval,
     };
   }
 }

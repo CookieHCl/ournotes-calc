@@ -320,6 +320,10 @@ export interface SweepDeckEntry {
   label: string;
   sources: string[];
   kind: 'base' | 'count' | 'luck-gp' | 'sections' | 'candidates';
+  /** Structured intent metadata from the highest-priority merged source */
+  intentCount?: number;
+  intentLuckGP?: { g: number; p: number };
+  intentSectionCap?: number;
   members: string[]; // slot 0 = leader
   snaps: (string | null)[];
   power: number;
@@ -334,6 +338,55 @@ export interface SweepDeckEntry {
   luckDetail?: SweepLuckDetail;
   proven: boolean;
   pareto: boolean;
+}
+
+export interface DeckSelectionIntent {
+  kind: 'count' | 'luck-gp' | 'sections' | 'candidates';
+  targetCount?: number;
+  targetLuckGP?: { g: number; p: number };
+  /** Actual scoreLossPercent accepted at adoption time (used for sections ceiling & drift check) */
+  targetLossPercent: number;
+}
+
+export type DeckSelectionResolutionStatus =
+  | 'manual'
+  | 'kept'
+  | 'intent-matched'
+  | 'upgraded'
+  | 'fallback-base';
+
+export interface DeckSelectionResolution {
+  status: DeckSelectionResolutionStatus;
+  note: string;
+  previousDeckId?: string;
+  previousDeckStillOnPareto?: boolean;
+  previousDeckEval?: {
+    score: number;
+    sectionMetric: number;
+    scoreLossPercent: number;
+  };
+  dominatorIds?: string[];
+  baseIsDominator?: boolean;
+  needsReview?: boolean;
+  resolvedAt: number;
+}
+
+export interface DeckSelection {
+  deckId: string; // deckCanonicalId(members, snaps)
+  label: string;
+  kind: 'count' | 'luck-gp' | 'sections' | 'candidates';
+  intent: DeckSelectionIntent;
+  snapshot: DeckSnapshot & {
+    sectionMetric?: number;
+    sectionMetrics?: [number, number, number];
+    scoreLossPercent?: number;
+    sectionMetricGainPercent?: number;
+    missionCount?: number;
+    luckDetail?: SweepLuckDetail;
+    slotPowers?: number[];
+  };
+  selectedAt: number;
+  resolution?: DeckSelectionResolution;
 }
 
 export interface RuleResult {
@@ -358,6 +411,12 @@ export interface RuleResult {
   sweepStageText?: string;
   sweepEntries?: SweepDeckEntry[];
   sweepElapsedMs?: number;
+  /** Optional non-base Pareto deck adopted as the active main deck (null/undefined = base #1) */
+  selectedDeck?: DeckSelection | null;
+  /** Timestamp of latest manual adoption / revert (used for cloud sync merge) */
+  selectedDeckUpdatedAt?: number;
+  /** Resolution info from latest recalculation (persists even when transitioned back to base #1) */
+  selectionResolution?: DeckSelectionResolution | null;
   computedAt: number;
   error?: string;
   diff?: DeckDiff | null;

@@ -10,8 +10,10 @@ import {
   KeyRound,
   LayoutGrid,
   Loader2,
+  Pin,
   Play,
   RefreshCw,
+  RotateCcw,
   Settings2,
   Sparkles,
   Square,
@@ -43,7 +45,11 @@ import {
   missionKeyToCode,
   normalizeRuleSettings,
 } from './haneoka/defaults';
-import { clampRuleMissionSettings } from './haneoka/gekisoSweep';
+import {
+  buildDeckSelectionFromEntry,
+  clampRuleMissionSettings,
+  resolveSelectionAfterSweep,
+} from './haneoka/gekisoSweep';
 import { resolveJustWindow } from './haneoka/justSnaps';
 import { idbGet, idbSet } from './storage/db';
 import {
@@ -60,6 +66,7 @@ import type {
   BandId,
   BoxChangeEntry,
   ChangeReason,
+  DeckSelection,
   DeckSnapshot,
   EngineHit,
   HaneokaCatalog,
@@ -68,6 +75,7 @@ import type {
   RuleResult,
   RuleSettings,
   ServerId,
+  SweepDeckEntry,
   TeamDataSnapshot,
 } from './types';
 import { BAND_IDS, MISSION_ORDER, MUSIC_TYPE_META } from './types';
@@ -96,6 +104,24 @@ const fmtSectionMetric = (mission: MissionKey, n: number | undefined) => {
   if (mission === 'luck') return `${Math.round(n).toLocaleString('ko-KR')}pt`;
   return n >= 1000 ? Math.round(n).toLocaleString('ko-KR') : n.toFixed(1);
 };
+
+function extractActiveDeckSnapshot(
+  res: RuleResult | undefined,
+  battleSort: RuleSettings['battleSort']
+): DeckSnapshot | null {
+  if (!res) return null;
+  if (res.selectedDeck?.snapshot?.members?.length) {
+    const s = res.selectedDeck.snapshot;
+    return {
+      leader: s.leader,
+      members: [...s.members],
+      snaps: [...s.snaps],
+      score: s.score,
+      power: s.power,
+    };
+  }
+  return extractDeckSnapshot(res.hits, res.battleRows, battleSort);
+}
 
 function loadSavedRuleSettings(server: ServerId): Record<RuleId, RuleSettings> {
   const defaults = createAllDefaultRuleSettings();
@@ -743,7 +769,9 @@ export default function App() {
 
   const unacknowledgedDiffCount = useMemo(
     () =>
-      Object.values(results).filter((r) => r?.diff?.changed && !r.diff.acknowledged).length,
+      Object.values(results).filter(
+        (r) => (r?.diff?.changed && !r.diff.acknowledged) || Boolean(r?.selectionResolution?.needsReview)
+      ).length,
     [results]
   );
 
@@ -780,21 +808,19 @@ export default function App() {
       }, 150);
 
       try {
-        // Capture previous deck snapshots BEFORE overwriting with live previews
+        // Capture previous ACTIVE deck snapshots & selections BEFORE overwriting with live previews
         const prevSnapshots = new Map<RuleId, DeckSnapshot | null>();
+        const prevSelections = new Map<RuleId, DeckSelection | null>();
         const prevMusicTypes = new Map<RuleId, number>();
         for (const rid of targetIds) {
-          const prev = results[rid];
-          prevSnapshots.set(
-            rid,
-            prev
-              ? extractDeckSnapshot(prev.hits, prev.battleRows, settingsSource[rid].battleSort)
-              : null
-          );
+          const prev = resultsRef.current[rid] ?? results[rid];
+          prevSnapshots.set(rid, extractActiveDeckSnapshot(prev, settingsSource[rid].battleSort));
+          prevSelections.set(rid, prev?.selectedDeck ?? null);
           if (prev) prevMusicTypes.set(rid, prev.musicType);
         }
 
         // Immediately mark target rules as queued and clear stale Stage-2 UI at t=0
+        // (preserve existing selectedDeck so active adopted cards do not flash back to #1 while running)
         setResults((prev) => {
           const next = { ...prev };
           for (const rid of targetIds) {
@@ -820,6 +846,9 @@ export default function App() {
               sweepStageText: undefined,
               sweepEntries: undefined,
               sweepElapsedMs: undefined,
+              selectedDeck: existing?.selectedDeck ?? null,
+              selectedDeckUpdatedAt: existing?.selectedDeckUpdatedAt,
+              selectionResolution: existing?.selectionResolution ?? null,
               computedAt: existing?.computedAt ?? 0,
               diff: existing?.diff ?? null,
             };
@@ -867,6 +896,14 @@ export default function App() {
             const bandId = Number(bStr) as BandId;
             const cfg = settingsSource[rid];
             const plannedStage2 = cfg.mode === 'score' && cfg.autoSweep;
+            const prevSel = prevSelections.get(rid) ?? null;
+            const prevSnap = prevSnapshots.get(rid) ?? null;
+            const resolvedReason: ChangeReason =
+              overrideReason ??
+              pendingReasons[rid] ??
+              (prevMusicTypes.has(rid) && prevMusicTypes.get(rid) !== effectiveMusicType
+                ? 'attribute'
+                : 'settings');
 
             setResults((prev) => ({
               ...prev,
@@ -928,16 +965,6 @@ export default function App() {
                 abortCtrl.signal
               );
 
-              const prevSnap = prevSnapshots.get(rid) ?? null;
-              const nextSnap = extractDeckSnapshot(out.hits, out.battleRows, cfg.battleSort);
-              const reason: ChangeReason =
-                overrideReason ??
-                pendingReasons[rid] ??
-                (prevMusicTypes.has(rid) && prevMusicTypes.get(rid) !== effectiveMusicType
-                  ? 'attribute'
-                  : 'settings');
-              const diff = computeDeckDiff(prevSnap, nextSnap, reason);
-
               const willRunStage2 = Boolean(plannedStage2 && out.hits[0]);
               if (willRunStage2) {
                 baseHitForStage2 = out.hits[0];
@@ -945,31 +972,59 @@ export default function App() {
                 setBatchProgress((p) => ({ ...p, stage2Total: Math.max(0, p.stage2Total - 1) }));
               }
 
-              const finalResult: RuleResult = {
-                ruleId: rid,
-                bandId,
-                mission: mKey,
-                musicType: effectiveMusicType,
-                inputHash: finalHash,
-                engineVersion: mf.modelVersion,
-                releaseId: catalog.identity.releaseId,
-                status: 'done',
-                proven: out.proven,
-                stopReason: out.stopReason,
-                elapsedMs: out.elapsedMs,
-                hits: out.hits,
-                battleRows: out.battleRows,
-                appliedJustWindowMs: out.appliedJustWindowMs,
-                sweepStatus: willRunStage2 ? 'running' : 'idle',
-                sweepStageText: willRunStage2 ? '2단계 시작 중…' : undefined,
-                sweepEntries: undefined,
-                baseSectionMetric: undefined,
-                baseSectionMetrics: undefined,
-                computedAt: Date.now(),
-                diff,
-              };
+              // If the user adopted a non-base Pareto deck AND Stage 2 will run, defer selection
+              // resolution & diff until Stage 2 finishes so there is zero flash or bogus #1 diff!
+              const deferSelectionToStage2 = Boolean(willRunStage2 && prevSel);
+              const nextBaseSnap = extractDeckSnapshot(out.hits, out.battleRows, cfg.battleSort);
+              const stage1Diff = deferSelectionToStage2
+                ? null
+                : computeDeckDiff(prevSnap, nextBaseSnap, resolvedReason);
+
+              const stage1Resolution =
+                !deferSelectionToStage2 && prevSel
+                  ? {
+                      status: 'fallback-base' as const,
+                      note: '2단계 파레토 비활성 · 기준 1위 적용',
+                      previousDeckId: prevSel.deckId,
+                      needsReview: true,
+                      resolvedAt: Date.now(),
+                    }
+                  : null;
 
               setResults((prev) => {
+                const existing = prev[rid];
+                const finalResult: RuleResult = {
+                  ruleId: rid,
+                  bandId,
+                  mission: mKey,
+                  musicType: effectiveMusicType,
+                  inputHash: finalHash,
+                  engineVersion: mf.modelVersion,
+                  releaseId: catalog.identity.releaseId,
+                  status: 'done',
+                  proven: out.proven,
+                  stopReason: out.stopReason,
+                  elapsedMs: out.elapsedMs,
+                  hits: out.hits,
+                  battleRows: out.battleRows,
+                  appliedJustWindowMs: out.appliedJustWindowMs,
+                  sweepStatus: willRunStage2 ? 'running' : 'idle',
+                  sweepStageText: willRunStage2
+                    ? deferSelectionToStage2
+                      ? '2단계 파레토 · 채택 덱 추적 중…'
+                      : '2단계 시작 중…'
+                    : undefined,
+                  sweepEntries: undefined,
+                  baseSectionMetric: undefined,
+                  baseSectionMetrics: undefined,
+                  selectedDeck: deferSelectionToStage2 ? prevSel : null,
+                  selectedDeckUpdatedAt: existing?.selectedDeckUpdatedAt,
+                  selectionResolution: deferSelectionToStage2
+                    ? existing?.selectionResolution ?? null
+                    : stage1Resolution,
+                  computedAt: Date.now(),
+                  diff: deferSelectionToStage2 ? existing?.diff ?? null : stage1Diff,
+                };
                 const next = { ...prev, [rid]: finalResult };
                 resultsRef.current = next;
                 persistResults(server, next);
@@ -1029,6 +1084,13 @@ export default function App() {
                   },
                   baseHitForStage2,
                   {
+                    previousSelectedDeck: prevSel
+                      ? {
+                          id: prevSel.deckId,
+                          members: prevSel.snapshot.members,
+                          snaps: prevSel.snapshot.snaps,
+                        }
+                      : null,
                     onStage: (sweepStageText) => {
                       setResults((prev) =>
                         prev[rid] ? { ...prev, [rid]: { ...prev[rid]!, sweepStageText } } : prev
@@ -1056,6 +1118,37 @@ export default function App() {
                 setResults((prev) => {
                   const cur = prev[rid];
                   if (!cur) return prev;
+
+                  let nextSelectedDeck = cur.selectedDeck ?? null;
+                  let nextSelectionResolution = cur.selectionResolution ?? null;
+                  let nextDiff = cur.diff ?? null;
+
+                  if (prevSel) {
+                    const resolved = resolveSelectionAfterSweep({
+                      mission: mKey,
+                      previousSelection: prevSel,
+                      sweepEntries: sweepOut.sweepEntries,
+                      previousDeckEval: sweepOut.previousDeckEval,
+                    });
+                    nextSelectedDeck = resolved.nextSelection;
+                    nextSelectionResolution = resolved.resolution;
+
+                    if (resolved.resolution.status === 'kept') {
+                      nextDiff = null;
+                    } else {
+                      const nextActiveSnap: DeckSnapshot | null = resolved.activeEntry
+                        ? {
+                            leader: resolved.activeEntry.members[0],
+                            members: [...resolved.activeEntry.members],
+                            snaps: [...resolved.activeEntry.snaps],
+                            score: resolved.activeEntry.score,
+                            power: resolved.activeEntry.power,
+                          }
+                        : extractDeckSnapshot(cur.hits, cur.battleRows, cfg.battleSort);
+                      nextDiff = computeDeckDiff(prevSnap, nextActiveSnap, resolvedReason);
+                    }
+                  }
+
                   const next = {
                     ...prev,
                     [rid]: {
@@ -1066,6 +1159,9 @@ export default function App() {
                       sweepStageText: undefined,
                       sweepEntries: sweepOut.sweepEntries,
                       sweepElapsedMs: sweepOut.sweepElapsedMs,
+                      selectedDeck: nextSelectedDeck,
+                      selectionResolution: nextSelectionResolution,
+                      diff: nextDiff,
                       computedAt: Date.now(),
                     },
                   };
@@ -1175,13 +1271,90 @@ export default function App() {
     scheduleGhPush(1500);
   };
 
+  const handleAdoptParetoDeck = useCallback(
+    (rid: RuleId, entry: SweepDeckEntry) => {
+      const now = Date.now();
+      setResults((prev) => {
+        const cur = prev[rid];
+        if (!cur) return prev;
+        const nextSelected =
+          entry.kind === 'base'
+            ? null
+            : buildDeckSelectionFromEntry(entry, {
+                resolution: {
+                  status: 'manual',
+                  note: `직접 채택 (${entry.label})`,
+                  resolvedAt: now,
+                },
+                selectedAt: now,
+              });
+        const nextDiff = cur.diff ? { ...cur.diff, acknowledged: true } : null;
+        const next = {
+          ...prev,
+          [rid]: {
+            ...cur,
+            selectedDeck: nextSelected,
+            selectedDeckUpdatedAt: now,
+            selectionResolution: null,
+            diff: nextDiff,
+          },
+        };
+        resultsRef.current = next;
+        persistResults(server, next);
+        scheduleGhPush(1500);
+        return next;
+      });
+    },
+    [server, persistResults, scheduleGhPush]
+  );
+
+  const handleRevertToBase = useCallback(
+    (rid: RuleId) => {
+      const now = Date.now();
+      setResults((prev) => {
+        const cur = prev[rid];
+        if (!cur) return prev;
+        const nextDiff = cur.diff ? { ...cur.diff, acknowledged: true } : null;
+        const next = {
+          ...prev,
+          [rid]: {
+            ...cur,
+            selectedDeck: null,
+            selectedDeckUpdatedAt: now,
+            selectionResolution: null,
+            diff: nextDiff,
+          },
+        };
+        resultsRef.current = next;
+        persistResults(server, next);
+        scheduleGhPush(1500);
+        return next;
+      });
+    },
+    [server, persistResults, scheduleGhPush]
+  );
+
   const acknowledgeDiff = (rid: RuleId) => {
     setResults((prev) => {
       const cur = prev[rid];
-      if (!cur?.diff) return prev;
+      if (!cur || (!cur.diff && !cur.selectionResolution?.needsReview)) return prev;
+      const nextSelRes = cur.selectionResolution
+        ? { ...cur.selectionResolution, needsReview: false }
+        : cur.selectionResolution;
+      const nextSel = cur.selectedDeck?.resolution
+        ? {
+            ...cur.selectedDeck,
+            resolution: { ...cur.selectedDeck.resolution, needsReview: false },
+          }
+        : cur.selectedDeck;
       const next = {
         ...prev,
-        [rid]: { ...cur, diff: { ...cur.diff, acknowledged: true } },
+        [rid]: {
+          ...cur,
+          diff: cur.diff ? { ...cur.diff, acknowledged: true } : cur.diff,
+          selectionResolution: nextSelRes,
+          selectedDeck: nextSel,
+        },
       };
       resultsRef.current = next;
       persistResults(server, next);
@@ -1194,8 +1367,23 @@ export default function App() {
     setResults((prev) => {
       const next = { ...prev };
       for (const [k, v] of Object.entries(prev)) {
-        if (v?.diff && !v.diff.acknowledged) {
-          next[k as RuleId] = { ...v, diff: { ...v.diff, acknowledged: true } };
+        if (!v) continue;
+        const hasDiff = Boolean(v.diff && !v.diff.acknowledged);
+        const hasReview = Boolean(v.selectionResolution?.needsReview);
+        if (hasDiff || hasReview) {
+          next[k as RuleId] = {
+            ...v,
+            diff: v.diff ? { ...v.diff, acknowledged: true } : v.diff,
+            selectionResolution: v.selectionResolution
+              ? { ...v.selectionResolution, needsReview: false }
+              : v.selectionResolution,
+            selectedDeck: v.selectedDeck?.resolution
+              ? {
+                  ...v.selectedDeck,
+                  resolution: { ...v.selectedDeck.resolution, needsReview: false },
+                }
+              : v.selectedDeck,
+          };
         }
       }
       resultsRef.current = next;
@@ -1516,14 +1704,41 @@ export default function App() {
                       const isDirty = dirtyRuleIds.includes(rid);
                       const isRunning = res?.status === 'running' || res?.status === 'queued';
                       const isSweeping = res?.sweepStatus === 'running';
-                      const paretoAlts = (res?.sweepEntries ?? []).filter(
-                        (e) => e.pareto && e.kind !== 'base'
-                      );
+                      const paretoAll = (res?.sweepEntries ?? []).filter((e) => e.pareto);
+                      const paretoAlts = paretoAll.filter((e) => e.kind !== 'base');
                       const maxGekisoAlt = paretoAlts.length
                         ? paretoAlts[paretoAlts.length - 1]
                         : null;
+                      const activeSel = res?.selectedDeck ?? null;
+                      const activeSweepEntry = activeSel
+                        ? res?.sweepEntries?.find((e) => e.id === activeSel.deckId) ?? null
+                        : null;
+                      const activeParetoIdx = activeSel
+                        ? paretoAll.findIndex((e) => e.id === activeSel.deckId)
+                        : -1;
                       const hasUnreadDiff = Boolean(res?.diff?.changed && !res.diff.acknowledged);
+                      const needsReview = Boolean(res?.selectionResolution?.needsReview);
+                      const hasCardAlert = hasUnreadDiff || needsReview;
                       const topHit = res?.hits?.[0];
+                      const displayMembers =
+                        activeSweepEntry?.members ?? activeSel?.snapshot.members ?? topHit?.members;
+                      const displaySnaps =
+                        activeSweepEntry?.snaps ?? activeSel?.snapshot.snaps ?? topHit?.snaps;
+                      const displayScore =
+                        activeSweepEntry?.score ??
+                        activeSel?.snapshot.score ??
+                        (topHit ? topHit.score?.mean ?? topHit.key : undefined);
+                      const displayPower =
+                        activeSweepEntry?.power ?? activeSel?.snapshot.power ?? topHit?.power;
+                      const displaySectionMetric =
+                        activeSweepEntry?.sectionMetric ??
+                        activeSel?.snapshot.sectionMetric ??
+                        res?.baseSectionMetric;
+                      const displayLossPct =
+                        activeSweepEntry?.scoreLossPercent ?? activeSel?.snapshot.scoreLossPercent;
+                      const displayGainPct =
+                        activeSweepEntry?.sectionMetricGainPercent ??
+                        activeSel?.snapshot.sectionMetricGainPercent;
                       const isTodayRule =
                         todayMissions &&
                         todayMissions.every((code) => code === missionKeyToCode(m.key));
@@ -1583,7 +1798,13 @@ export default function App() {
                         <article
                           key={rid}
                           className={`rule-card ${isRunning ? 'rule-card--running' : ''} ${
-                            hasUnreadDiff ? 'rule-card--changed' : isDirty && res ? 'rule-card--dirty' : ''
+                            hasCardAlert
+                              ? 'rule-card--changed'
+                              : activeSel
+                              ? 'rule-card--adopted'
+                              : isDirty && res
+                              ? 'rule-card--dirty'
+                              : ''
                           }`}
                         >
                           {/* Top Row: Mission & Status Badges + Quick Actions */}
@@ -1593,6 +1814,14 @@ export default function App() {
                                 {m.label}
                               </span>
                               {isTodayRule && <span className="badge badge--info">오늘 규칙</span>}
+                              {activeSel && (
+                                <span
+                                  className="badge badge--adopted"
+                                  title={`파레토 대안 채택 중: ${activeSel.label}`}
+                                >
+                                  <Pin size={10} /> {activeSel.label}
+                                </span>
+                              )}
                               {isRunning && (
                                 <span className="badge badge--info">
                                   <Loader2 size={10} className="spin" /> {res?.stageText || '계산 중'}
@@ -1608,6 +1837,9 @@ export default function App() {
                                 <span className="badge badge--changed">
                                   <Sparkles size={10} /> 덱 변경됨
                                 </span>
+                              )}
+                              {!hasUnreadDiff && needsReview && (
+                                <span className="badge badge--changed">파레토 확인</span>
                               )}
                             </div>
 
@@ -1650,7 +1882,7 @@ export default function App() {
                               <AlertTriangle size={16} />
                               <span>{res.error || '계산 오류'}</span>
                             </div>
-                          ) : topHit ? (
+                          ) : displayMembers?.length && displaySnaps ? (
                             <>
                               {/* Score + Delta + Submeta */}
                               <div
@@ -1659,7 +1891,17 @@ export default function App() {
                               >
                                 <div className="rule-card__score-row">
                                   <span className="rule-card__score tabular">
-                                    {fmtNum(topHit.score?.mean ?? topHit.key)}
+                                    {fmtNum(displayScore)}
+                                    {activeSel &&
+                                      typeof displayLossPct === 'number' &&
+                                      displayLossPct > 0.05 && (
+                                        <span
+                                          className="rule-card__delta--neg"
+                                          style={{ fontSize: 11.5, fontWeight: 700, marginLeft: 6 }}
+                                        >
+                                          (-{displayLossPct.toFixed(1)}%)
+                                        </span>
+                                      )}
                                   </span>
                                   {hasUnreadDiff && res?.diff && (
                                     <span
@@ -1676,28 +1918,35 @@ export default function App() {
                                 </div>
 
                                 <div className="rule-card__submeta tabular">
-                                  <span>종합력 {fmtNum(topHit.power)}</span>
-                                  {res.baseSectionMetric !== undefined && res.baseSectionMetric > 0 && (
+                                  <span>종합력 {fmtNum(displayPower)}</span>
+                                  {displaySectionMetric !== undefined && displaySectionMetric > 0 && (
                                     <span style={{ color: m.color, fontWeight: 700 }}>
-                                      {m.label} {fmtSectionMetric(m.key, res.baseSectionMetric)}
+                                      {m.label} {fmtSectionMetric(m.key, displaySectionMetric)}
+                                      {activeSel &&
+                                        typeof displayGainPct === 'number' &&
+                                        displayGainPct > 0.05 && (
+                                          <span style={{ color: '#4ade80', marginLeft: 4 }}>
+                                            (+{displayGainPct.toFixed(1)}%)
+                                          </span>
+                                        )}
                                     </span>
                                   )}
-                                  {res.battleRows?.[0] && (
+                                  {!activeSel && res?.battleRows?.[0] && (
                                     <span>
                                       1위 {res.battleRows[0].first.toFixed(2)}/3 · 격차{' '}
                                       {res.battleRows[0].gap > 0 ? `-${fmtNum(res.battleRows[0].gap)}` : '0'}
                                     </span>
                                   )}
-                                  {res.elapsedMs > 0 && (
+                                  {res && res.elapsedMs > 0 && (
                                     <span>{(res.elapsedMs / 1000).toFixed(2)}s</span>
                                   )}
                                 </div>
 
                                 <DeckStrip
                                   catalog={catalog}
-                                  members={topHit.members}
-                                  snaps={topHit.snaps}
-                                  diff={res.diff}
+                                  members={displayMembers}
+                                  snaps={displaySnaps}
+                                  diff={res?.diff}
                                   highlightDiff
                                 />
 
@@ -1717,6 +1966,33 @@ export default function App() {
                                         </strong>
                                       </span>
                                     )}
+                                  </div>
+                                ) : activeSel ? (
+                                  <div className="sweep-strip sweep-strip--adopted">
+                                    <span className="tabular sweep-strip__text">
+                                      파레토{' '}
+                                      <strong>
+                                        {activeParetoIdx >= 0
+                                          ? `#${activeParetoIdx + 1}/${paretoAll.length}`
+                                          : '채택'}
+                                      </strong>
+                                      {topHit && (
+                                        <span style={{ color: 'var(--text-dim)', marginLeft: 6 }}>
+                                          · 1위 {fmtNum(topHit.score?.mean ?? topHit.key)}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn btn--xs"
+                                      title="기준 1위 덱으로 복귀"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleRevertToBase(rid);
+                                      }}
+                                    >
+                                      <RotateCcw size={10} /> 1위로
+                                    </button>
                                   </div>
                                 ) : maxGekisoAlt ? (
                                   <div className="sweep-strip">
@@ -1741,14 +2017,32 @@ export default function App() {
                                 ) : null}
                               </div>
 
-                              {/* Changed Deck Quick Action Bar */}
-                              {hasUnreadDiff && res.diff && (
+                              {/* Changed Deck / Pareto Resolution Quick Action Bar */}
+                              {hasCardAlert && (
                                 <div className="rule-card__change-bar">
                                   <span>
-                                    사유: <strong>{REASON_SHORT[res.diff.reason]}</strong> · 교체{' '}
-                                    {res.diff.memberChanges.length}멤버 / {res.diff.snapChanges.length}스냅
+                                    {res?.selectionResolution &&
+                                    res.selectionResolution.status !== 'manual' &&
+                                    res.selectionResolution.status !== 'kept' ? (
+                                      <>
+                                        <strong>{res.selectionResolution.note}</strong>
+                                        {hasUnreadDiff && res.diff && (
+                                          <>
+                                            {' '}
+                                            · 교체 {res.diff.memberChanges.length}멤버 /{' '}
+                                            {res.diff.snapChanges.length}스냅
+                                          </>
+                                        )}
+                                      </>
+                                    ) : hasUnreadDiff && res?.diff ? (
+                                      <>
+                                        사유: <strong>{REASON_SHORT[res.diff.reason]}</strong> · 교체{' '}
+                                        {res.diff.memberChanges.length}멤버 /{' '}
+                                        {res.diff.snapChanges.length}스냅
+                                      </>
+                                    ) : null}
                                   </span>
-                                  <div style={{ display: 'flex', gap: 4 }}>
+                                  <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
                                     <button
                                       className="btn btn--xs"
                                       onClick={() => setDetailRuleId(rid)}
@@ -1850,6 +2144,8 @@ export default function App() {
           settings={ruleSettings[detailRuleId]}
           onClose={() => setDetailRuleId(null)}
           onAcknowledgeDiff={() => acknowledgeDiff(detailRuleId)}
+          onAdoptDeck={(entry) => handleAdoptParetoDeck(detailRuleId, entry)}
+          onRevertToBase={() => handleRevertToBase(detailRuleId)}
           onOpenSettings={() => {
             const r = results[detailRuleId]!;
             setDetailRuleId(null);

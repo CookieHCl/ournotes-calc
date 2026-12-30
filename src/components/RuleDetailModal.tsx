@@ -1,7 +1,8 @@
 import React, { useRef, useState } from 'react';
-import { Check, Crown, Layers, Loader2, Swords, X } from 'lucide-react';
+import { Check, Crown, Info, Layers, Loader2, Pin, RotateCcw, Swords, X } from 'lucide-react';
 import { haneokaAssetUrl, pickLocalized } from '../haneoka/api';
 import { computeDeckDiff } from '../haneoka/defaults';
+import { formatSelectionIntent } from '../haneoka/gekisoSweep';
 import { getBaseJustMs } from '../haneoka/justSnaps';
 import type { ChangeReason, DeckSnapshot, HaneokaCatalog, MissionKey, RuleResult, RuleSettings, SweepDeckEntry } from '../types';
 import { MISSION_ORDER } from '../types';
@@ -22,6 +23,8 @@ interface RuleDetailModalProps {
   settings: RuleSettings;
   onClose: () => void;
   onAcknowledgeDiff: () => void;
+  onAdoptDeck: (entry: SweepDeckEntry) => void;
+  onRevertToBase: () => void;
   onOpenSettings: () => void;
   onRecalculate: () => void;
 }
@@ -62,6 +65,8 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
   settings,
   onClose,
   onAcknowledgeDiff,
+  onAdoptDeck,
+  onRevertToBase,
   onOpenSettings,
   onRecalculate,
 }) => {
@@ -75,6 +80,35 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
   const paretoEntries = sweepEntries.filter((e) => e.pareto);
   const dominatedEntries = sweepEntries.filter((e) => !e.pareto);
   const baseEntry = paretoEntries.find((e) => e.kind === 'base') ?? paretoEntries[0];
+  const activeSel = result.selectedDeck ?? null;
+  const activeSweepEntry = activeSel
+    ? sweepEntries.find((e) => e.id === activeSel.deckId) ?? null
+    : baseEntry ?? null;
+  const adoptedId = activeSel ? activeSel.deckId : baseEntry?.id ?? null;
+  const selRes = result.selectionResolution ?? null;
+  const dominatorIds = selRes?.dominatorIds ?? [];
+  const dominatorSet = new Set(dominatorIds);
+  const prevDeckId = selRes?.previousDeckId ?? null;
+  const prevDeckStillOnPareto = Boolean(selRes?.previousDeckStillOnPareto);
+
+  const activeMembers =
+    activeSweepEntry?.members ?? activeSel?.snapshot.members ?? topHit?.members ?? [];
+  const activeSnaps =
+    activeSweepEntry?.snaps ?? activeSel?.snapshot.snaps ?? topHit?.snaps ?? [];
+  const activeScore =
+    activeSweepEntry?.score ??
+    activeSel?.snapshot.score ??
+    (topHit ? topHit.score?.mean ?? topHit.key : undefined);
+  const activePower = activeSweepEntry?.power ?? activeSel?.snapshot.power ?? topHit?.power;
+  const activeSlotPowers =
+    activeSweepEntry?.slotPowers ?? activeSel?.snapshot.slotPowers ?? topHit?.slotPowers;
+  const activeSectionMetric =
+    activeSweepEntry?.sectionMetric ??
+    activeSel?.snapshot.sectionMetric ??
+    result.baseSectionMetric;
+  const activeLossPct =
+    activeSweepEntry?.scoreLossPercent ?? activeSel?.snapshot.scoreLossPercent;
+
   const baseSnapshot: DeckSnapshot | null = baseEntry
     ? {
         leader: baseEntry.members[0],
@@ -104,6 +138,9 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
 
   const renderSweepCard = (entry: SweepDeckEntry, idx: number, showDiffVsBase: boolean) => {
     const isBase = entry.kind === 'base';
+    const isAdopted = Boolean(entry.pareto && entry.id === adoptedId);
+    const isDominator = Boolean(entry.pareto && dominatorSet.has(entry.id));
+    const isPrevDeck = Boolean(prevDeckId && entry.id === prevDeckId && prevDeckStillOnPareto);
     const isHighlighted = hoveredSweepId === entry.id || selectedSweepId === entry.id;
     const vsBaseDiff =
       showDiffVsBase && !isBase && baseSnapshot
@@ -130,7 +167,9 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
         }}
         onMouseEnter={() => setHoveredSweepId(entry.id)}
         onMouseLeave={() => setHoveredSweepId((prev) => (prev === entry.id ? null : prev))}
-        className={`sweep-row ${isBase ? 'sweep-row--base' : ''} ${!entry.pareto ? 'sweep-row--dominated' : ''} ${
+        className={`sweep-row ${isBase ? 'sweep-row--base' : ''} ${
+          !entry.pareto ? 'sweep-row--dominated' : ''
+        } ${isAdopted ? 'sweep-row--adopted' : ''} ${
           isHighlighted ? 'sweep-row--active' : ''
         }`}
       >
@@ -150,12 +189,42 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
             >
               {isBase ? '기준 1위' : `#${idx + 1} ${entry.label}`}
             </span>
+            {isAdopted && (
+              <span className="badge badge--adopted">
+                <Pin size={10} /> 메인 사용 중
+              </span>
+            )}
+            {isDominator && <span className="badge badge--ok">기존 덱 상위 호환</span>}
+            {isPrevDeck && !isAdopted && (
+              <span className="badge badge--changed">이전 채택 덱</span>
+            )}
             {!entry.proven && <span className="badge badge--muted">미증명</span>}
             {extraSources.map((src) => (
               <span key={src} className="rule-chip">
                 +{src}
               </span>
             ))}
+            {entry.pareto && !isAdopted && (
+              <button
+                type="button"
+                className={`btn btn--xs ${isBase ? '' : 'btn--primary'}`}
+                style={{ marginLeft: 'auto' }}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onAdoptDeck(entry);
+                }}
+              >
+                {isBase ? (
+                  <>
+                    <RotateCcw size={11} /> 기준 1위로 복귀
+                  </>
+                ) : (
+                  <>
+                    <Pin size={11} /> 메인으로 채택
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
           <div className="sweep-row__metrics tabular">
@@ -235,11 +304,19 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
             <span className="badge badge--info" style={{ color: missionMeta.color }}>
               {missionMeta.label}
             </span>
+            {activeSel && (
+              <span className="badge badge--adopted">
+                <Pin size={10} /> 채택: {activeSel.label}
+              </span>
+            )}
             {result.proven && <span className="badge badge--ok">최적 증명</span>}
             {diff?.changed && !diff.acknowledged && (
               <span className="badge badge--changed">
                 덱 변경됨 ({REASON_LABELS[diff.reason]})
               </span>
+            )}
+            {(!diff?.changed || diff.acknowledged) && selRes?.needsReview && (
+              <span className="badge badge--changed">파레토 확인 권장</span>
             )}
           </div>
           <button className="btn btn--icon" onClick={onClose} aria-label="닫기">
@@ -248,12 +325,72 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
         </div>
 
         <div className="modal-body">
+          {/* Post-Recalculation Pareto Resolution Notice */}
+          {selRes && selRes.status !== 'manual' && selRes.status !== 'kept' && (
+            <div
+              className="settings-section"
+              style={{
+                borderColor: selRes.needsReview
+                  ? 'rgba(245, 158, 11, 0.5)'
+                  : 'rgba(45, 212, 191, 0.45)',
+                background: selRes.needsReview
+                  ? 'rgba(245, 158, 11, 0.08)'
+                  : 'rgba(45, 212, 191, 0.07)',
+              }}
+            >
+              <div className="settings-section__title">
+                <span
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    color: selRes.needsReview ? '#fcd34d' : '#5eead4',
+                  }}
+                >
+                  <Info size={14} />
+                  파레토 채택 덱 추적 결과: {selRes.note}
+                </span>
+                {selRes.needsReview && (!diff?.changed || diff.acknowledged) && (
+                  <button className="btn btn--amber btn--xs" onClick={onAcknowledgeDiff}>
+                    <Check size={12} /> 확인 완료
+                  </button>
+                )}
+              </div>
+              <div
+                className="tabular"
+                style={{ fontSize: 12, color: 'var(--text-dim)', display: 'flex', flexWrap: 'wrap', gap: 10 }}
+              >
+                {selRes.previousDeckEval && (
+                  <span>
+                    이전 채택 덱 현재 실측: 총점{' '}
+                    <strong style={{ color: '#e2e8f0' }}>{fmtNum(selRes.previousDeckEval.score)}</strong>
+                    {selRes.previousDeckEval.scoreLossPercent > 0.05
+                      ? ` (-${selRes.previousDeckEval.scoreLossPercent.toFixed(1)}%)`
+                      : ''}{' '}
+                    · {missionMeta.label}{' '}
+                    <strong style={{ color: missionMeta.color }}>
+                      {fmtSectionMetric(result.mission, selRes.previousDeckEval.sectionMetric)}
+                    </strong>
+                  </span>
+                )}
+                {selRes.baseIsDominator && (
+                  <span className="badge badge--ok">기준 1위도 기존 채택 덱보다 상위 호환</span>
+                )}
+                {selRes.previousDeckStillOnPareto && (
+                  <span className="badge badge--changed">
+                    기존 채택 덱이 아래 파레토에 남아있음 (원하면 1클릭 복귀)
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Diff Comparison Section */}
           {diff?.changed && (
             <div className="settings-section" style={{ borderColor: 'rgba(245, 158, 11, 0.5)' }}>
               <div className="settings-section__title">
                 <span style={{ color: '#fcd34d' }}>
-                  변경 내역 비교 · 사유: {REASON_LABELS[diff.reason]}
+                  변경 내역 비교 (현재 메인 덱 기준) · 사유: {REASON_LABELS[diff.reason]}
                 </span>
                 {!diff.acknowledged && (
                   <button className="btn btn--amber btn--xs" onClick={onAcknowledgeDiff}>
@@ -265,7 +402,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               <div className="diff-compare">
                 <div className="settings-section" style={{ background: 'var(--bg-inset)' }}>
                   <div className="field-label">
-                    <span>이전 덱</span>
+                    <span>이전 메인 덱</span>
                     <span className="tabular">{fmtNum(diff.previous.score)}점</span>
                   </div>
                   <DeckStrip
@@ -277,20 +414,22 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                 </div>
                 <div className="settings-section" style={{ background: 'var(--bg-inset)', borderColor: 'rgba(245, 158, 11, 0.4)' }}>
                   <div className="field-label">
-                    <span style={{ color: '#fde68a' }}>새 덱</span>
+                    <span style={{ color: '#fde68a' }}>
+                      새 메인 덱{activeSel ? ` (${activeSel.label})` : ' (기준 1위)'}
+                    </span>
                     <span className="tabular">
-                      {fmtNum(topHit?.score?.mean ?? topHit?.key)}점{' '}
+                      {fmtNum(activeScore)}점{' '}
                       <strong className={diff.scoreDelta >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}>
                         ({diff.scoreDelta >= 0 ? '+' : ''}
                         {fmtNum(diff.scoreDelta)})
                       </strong>
                     </span>
                   </div>
-                  {topHit && (
+                  {activeMembers.length > 0 && (
                     <DeckStrip
                       catalog={catalog}
-                      members={topHit.members}
-                      snaps={topHit.snaps}
+                      members={activeMembers}
+                      snaps={activeSnaps}
                       diff={diff}
                       highlightDiff
                     />
@@ -300,7 +439,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 12 }}>
                 {diff.leaderChanged && (
                   <span className="badge badge--changed">
-                    리더 변경: {cardName(catalog, diff.previous.leader)} → {cardName(catalog, topHit?.members[0] ?? null)}
+                    리더 변경: {cardName(catalog, diff.previous.leader)} → {cardName(catalog, activeMembers[0] ?? null)}
                   </span>
                 )}
                 {diff.memberChanges.map((mc) => (
@@ -317,15 +456,42 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
             </div>
           )}
 
-          {/* Top Deck Detailed Breakdown */}
-          {topHit ? (
-            <div className="settings-section">
+          {/* Active Main Deck Detailed Breakdown */}
+          {activeMembers.length > 0 ? (
+            <div
+              className="settings-section"
+              style={activeSel ? { borderColor: 'rgba(45, 212, 191, 0.45)' } : undefined}
+            >
               <div className="settings-section__title">
-                <span>추천 1위 편성 상세</span>
+                <span style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>
+                    {activeSel
+                      ? `현재 메인 편성 상세 (채택: ${activeSel.label})`
+                      : '추천 1위 편성 상세'}
+                  </span>
+                  {activeSel && (
+                    <>
+                      <span className="rule-chip" style={{ color: '#5eead4', borderColor: 'rgba(45,212,191,0.35)' }}>
+                        추적 의도: {formatSelectionIntent(activeSel.intent, result.mission)}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn--xs"
+                        onClick={onRevertToBase}
+                      >
+                        <RotateCcw size={11} /> 기준 1위로 복귀
+                      </button>
+                    </>
+                  )}
+                </span>
                 <span className="tabular" style={{ fontSize: 12, color: 'var(--text-dim)' }}>
-                  평균 점수 {fmtNum(topHit.score?.mean ?? topHit.key)} · 종합력 {fmtNum(topHit.power)}
-                  {result.baseSectionMetric !== undefined && result.baseSectionMetric > 0
-                    ? ` · ${missionMeta.label} ${fmtSectionMetric(result.mission, result.baseSectionMetric)}`
+                  평균 점수 {fmtNum(activeScore)}
+                  {activeSel && typeof activeLossPct === 'number' && activeLossPct > 0.05
+                    ? ` (-${activeLossPct.toFixed(1)}%)`
+                    : ''}{' '}
+                  · 종합력 {fmtNum(activePower)}
+                  {activeSectionMetric !== undefined && activeSectionMetric > 0
+                    ? ` · ${missionMeta.label} ${fmtSectionMetric(result.mission, activeSectionMetric)}`
                     : ''}{' '}
                   · 계산 {(result.elapsedMs / 1000).toFixed(2)}s
                   {result.appliedJustWindowMs
@@ -337,14 +503,14 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               </div>
 
               <div className="box-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))' }}>
-                {DISPLAY_SLOT_ORDER.filter((idx) => idx < topHit.members.length).map((idx) => {
-                  const mKey = topHit.members[idx];
+                {DISPLAY_SLOT_ORDER.filter((idx) => idx < activeMembers.length).map((idx) => {
+                  const mKey = activeMembers[idx];
                   const mId = Number(mKey.replace(/^m/, ''));
                   const mCard = catalog.members[String(mId)];
-                  const sKey = topHit.snaps[idx] ?? null;
+                  const sKey = activeSnaps[idx] ?? null;
                   const sId = sKey ? Number(sKey.replace(/^s/, '')) : null;
                   const sCard = sId !== null ? catalog.snapshots[String(sId)] : undefined;
-                  const slotPower = topHit.slotPowers?.[idx];
+                  const slotPower = activeSlotPowers?.[idx];
 
                   return (
                     <div
@@ -437,8 +603,13 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                   missionLabel={missionMeta.label}
                   missionColor={missionMeta.color}
                   hoveredId={hoveredSweepId}
+                  selectedId={selectedSweepId}
+                  adoptedId={adoptedId}
+                  dominatorIds={dominatorIds}
+                  previousDeckId={prevDeckStillOnPareto ? prevDeckId : null}
                   onHover={setHoveredSweepId}
                   onSelect={handleSelectSweepEntry}
+                  onAdopt={onAdoptDeck}
                 />
               )}
 

@@ -2,6 +2,9 @@ import type {
   BandId,
   BoxMember,
   CatalogMember,
+  DeckSelection,
+  DeckSelectionIntent,
+  DeckSelectionResolution,
   HaneokaCatalog,
   MissionKey,
   RuleSettings,
@@ -68,6 +71,8 @@ export interface SweepTaskSpec {
   kind: 'count' | 'luck-gp';
   /** One or more exact WASM constraint branches (best score across branches wins) */
   branches: SweepBranchSpec[];
+  /** Target member count for JUST/COMBO count sweeps */
+  countTarget?: number;
   /** Expected LUCK (g, p) metadata for display */
   luckTarget?: { g: number; p: number; maxPowerIndex: number };
 }
@@ -699,6 +704,7 @@ export function buildHybridSweepTasks(params: {
         id: `count:${k}`,
         label: `${tag} ${k}명`,
         kind: 'count',
+        countTarget: k,
         branches: [
           {
             requiredMembers: [...settings.requiredMembers],
@@ -892,6 +898,10 @@ export function buildHybridSweepTasks(params: {
 export interface RawSweepCandidate {
   label: string;
   kind: SweepDeckEntry['kind'];
+  intentCount?: number;
+  intentLuckGP?: { g: number; p: number };
+  intentSectionCap?: number;
+  originRank?: number;
   members: string[];
   snaps: (string | null)[];
   power: number;
@@ -919,9 +929,72 @@ export function deckCanonicalId(members: string[], snaps: (string | null)[]): st
   return JSON.stringify([leaderPair, restPairs]);
 }
 
+function candidateKindPriority(k: SweepDeckEntry['kind']): number {
+  if (k === 'base') return 0;
+  if (k === 'count' || k === 'luck-gp') return 1;
+  if (k === 'sections') return 2;
+  return 3;
+}
+
 /**
- * Deduplicates candidate decks, merges source labels, computes deltas relative to base,
- * and marks the exact (Total Score, Real Section Metric) Pareto frontier.
+ * Deterministic comparator for merging identical decks from multiple Stage-2 tracks.
+ * Strict priority order:
+ * 1. base (기준 1위)
+ * 2. count / luck-gp (인원수 조건 — exact match / tighter count preferred)
+ * 3. sections (구간최적 조건 — tighter loss % cap preferred)
+ * 4. candidates (다목적 후보 — deterministic origin order)
+ * Returns < 0 if `a` has strictly higher priority than `b`.
+ */
+function compareCandidatePriority(a: RawSweepCandidate, b: RawSweepCandidate): number {
+  const pa = candidateKindPriority(a.kind);
+  const pb = candidateKindPriority(b.kind);
+  if (pa !== pb) return pa - pb;
+
+  if (a.kind === 'count' && b.kind === 'count') {
+    const aExact = a.intentCount !== undefined && a.intentCount === a.missionCount ? 0 : 1;
+    const bExact = b.intentCount !== undefined && b.intentCount === b.missionCount ? 0 : 1;
+    if (aExact !== bExact) return aExact - bExact;
+    const ak = a.intentCount ?? 0;
+    const bk = b.intentCount ?? 0;
+    if (ak !== bk) return bk - ak; // higher (tighter) k wins
+  } else if (a.kind === 'luck-gp' && b.kind === 'luck-gp') {
+    const aExact =
+      a.intentLuckGP &&
+      a.luckDetail &&
+      a.intentLuckGP.g === a.luckDetail.gaugeCount &&
+      a.intentLuckGP.p === a.luckDetail.ptCount
+        ? 0
+        : 1;
+    const bExact =
+      b.intentLuckGP &&
+      b.luckDetail &&
+      b.intentLuckGP.g === b.luckDetail.gaugeCount &&
+      b.intentLuckGP.p === b.luckDetail.ptCount
+        ? 0
+        : 1;
+    if (aExact !== bExact) return aExact - bExact;
+    const aSum = (a.intentLuckGP?.g ?? 0) + (a.intentLuckGP?.p ?? 0);
+    const bSum = (b.intentLuckGP?.g ?? 0) + (b.intentLuckGP?.p ?? 0);
+    if (aSum !== bSum) return bSum - aSum;
+    const ap = a.intentLuckGP?.p ?? 0;
+    const bp = b.intentLuckGP?.p ?? 0;
+    if (ap !== bp) return bp - ap;
+  } else if (a.kind === 'sections' && b.kind === 'sections') {
+    const ac = a.intentSectionCap ?? Infinity;
+    const bc = b.intentSectionCap ?? Infinity;
+    if (ac !== bc) return ac - bc; // tighter (smaller) cap wins
+  } else if (a.kind === 'candidates' && b.kind === 'candidates') {
+    const ar = a.originRank ?? 99;
+    const br = b.originRank ?? 99;
+    if (ar !== br) return ar - br;
+  }
+
+  return a.label.localeCompare(b.label, 'ko');
+}
+
+/**
+ * Deduplicates candidate decks with deterministic 1->2->3->4 priority merging,
+ * computes deltas relative to base, and marks the exact (Total Score, Real Section Metric) Pareto frontier.
  */
 export function finalizeParetoSweepEntries(
   baseId: string,
@@ -933,7 +1006,7 @@ export function finalizeParetoSweepEntries(
     string,
     {
       entry: RawSweepCandidate;
-      sources: string[];
+      sourceMap: Map<string, RawSweepCandidate>;
     }
   >();
 
@@ -941,14 +1014,21 @@ export function finalizeParetoSweepEntries(
     const id = deckCanonicalId(c.members, c.snaps);
     const existing = merged.get(id);
     if (!existing) {
-      merged.set(id, { entry: { ...c }, sources: [c.label] });
+      const sourceMap = new Map<string, RawSweepCandidate>();
+      sourceMap.set(c.label, c);
+      merged.set(id, { entry: { ...c }, sourceMap });
     } else {
-      if (!existing.sources.includes(c.label)) existing.sources.push(c.label);
-      const kindPriority = (k: SweepDeckEntry['kind']) =>
-        k === 'base' ? 0 : k === 'count' || k === 'luck-gp' ? 1 : k === 'sections' ? 2 : 3;
-      if (kindPriority(c.kind) < kindPriority(existing.entry.kind)) {
+      const prevSrc = existing.sourceMap.get(c.label);
+      if (!prevSrc || compareCandidatePriority(c, prevSrc) < 0) {
+        existing.sourceMap.set(c.label, c);
+      }
+      if (compareCandidatePriority(c, existing.entry) < 0) {
         existing.entry.kind = c.kind;
         existing.entry.label = c.label;
+        existing.entry.intentCount = c.intentCount;
+        existing.entry.intentLuckGP = c.intentLuckGP;
+        existing.entry.intentSectionCap = c.intentSectionCap;
+        existing.entry.originRank = c.originRank;
       }
       if (c.proven) existing.entry.proven = true;
       if (c.score > existing.entry.score) existing.entry.score = c.score;
@@ -963,17 +1043,31 @@ export function finalizeParetoSweepEntries(
   const baseScore = baseRecord.entry.score;
   const baseMetric = baseRecord.entry.sectionMetric;
 
-  const entries: SweepDeckEntry[] = [...merged.entries()].map(([id, { entry, sources }]) => {
+  const entries: SweepDeckEntry[] = [...merged.entries()].map(([id, { entry, sourceMap }]) => {
     const scoreDelta = entry.score - baseScore;
     const scoreLossPercent =
       baseScore > 0 ? Math.round(((baseScore - entry.score) / baseScore) * 10000) / 100 : 0;
     const sectionMetricGainPercent =
       baseMetric > 0 ? Math.round(((entry.sectionMetric - baseMetric) / baseMetric) * 1000) / 10 : 0;
+    const sortedSources = [...sourceMap.values()]
+      .sort(compareCandidatePriority)
+      .map((s) => (s.kind === 'base' ? '기준 1위' : s.label));
+    const uniqueSources = [...new Set(sortedSources)];
+
     return {
       id,
       label: entry.kind === 'base' ? '기준 1위' : entry.label,
-      sources,
+      sources: uniqueSources,
       kind: entry.kind,
+      intentCount: entry.kind === 'count' ? entry.intentCount ?? entry.missionCount : undefined,
+      intentLuckGP:
+        entry.kind === 'luck-gp'
+          ? entry.intentLuckGP ??
+            (entry.luckDetail
+              ? { g: entry.luckDetail.gaugeCount, p: entry.luckDetail.ptCount }
+              : undefined)
+          : undefined,
+      intentSectionCap: entry.kind === 'sections' ? entry.intentSectionCap : undefined,
       members: entry.members,
       snaps: entry.snaps,
       power: entry.power,
@@ -1029,4 +1123,416 @@ export function finalizeParetoSweepEntries(
   });
 
   return entries;
+}
+
+// ===== Pareto Deck Adoption & Post-Recalculation Resolution =====
+
+export function buildIntentFromSweepEntry(entry: SweepDeckEntry): DeckSelectionIntent {
+  const loss = Math.max(0, Number.isFinite(entry.scoreLossPercent) ? entry.scoreLossPercent : 0);
+  if (entry.kind === 'count') {
+    return {
+      kind: 'count',
+      targetCount: entry.intentCount ?? entry.missionCount,
+      targetLossPercent: loss,
+    };
+  }
+  if (entry.kind === 'luck-gp') {
+    const gp =
+      entry.intentLuckGP ??
+      (entry.luckDetail
+        ? { g: entry.luckDetail.gaugeCount, p: entry.luckDetail.ptCount }
+        : { g: 0, p: 0 });
+    return {
+      kind: 'luck-gp',
+      targetLuckGP: { g: gp.g, p: gp.p },
+      targetLossPercent: loss,
+    };
+  }
+  if (entry.kind === 'sections') {
+    return {
+      kind: 'sections',
+      targetLossPercent: loss,
+    };
+  }
+  return {
+    kind: 'candidates',
+    targetLossPercent: loss,
+  };
+}
+
+export function formatSelectionIntent(intent: DeckSelectionIntent, mission: MissionKey): string {
+  const tag = mission === 'just' ? 'JUST' : mission === 'combo' ? 'COMBO' : 'LUCK';
+  if (intent.kind === 'count') {
+    return `${tag} ${intent.targetCount ?? 0}명`;
+  }
+  if (intent.kind === 'luck-gp' && intent.targetLuckGP) {
+    const { g, p } = intent.targetLuckGP;
+    if (p === 0) return `LUCK 게이지 ${g}명`;
+    if (g === 0) return `LUCK pt ${p}명`;
+    return `LUCK ${g}+${p}`;
+  }
+  if (intent.kind === 'sections') {
+    return `구간최적 ≤${intent.targetLossPercent.toFixed(1)}%`;
+  }
+  return '다목적 후보';
+}
+
+export function buildDeckSelectionFromEntry(
+  entry: SweepDeckEntry,
+  options?: {
+    overrideIntent?: DeckSelectionIntent;
+    resolution?: DeckSelectionResolution;
+    selectedAt?: number;
+  }
+): DeckSelection {
+  const kind: DeckSelection['kind'] = entry.kind === 'base' ? 'candidates' : entry.kind;
+  const intent = options?.overrideIntent ?? buildIntentFromSweepEntry(entry);
+  return {
+    deckId: entry.id,
+    label: entry.label,
+    kind,
+    intent,
+    snapshot: {
+      leader: entry.members[0],
+      members: [...entry.members],
+      snaps: [...entry.snaps],
+      score: entry.score,
+      power: entry.power,
+      sectionMetric: entry.sectionMetric,
+      sectionMetrics: entry.sectionMetrics ? [...entry.sectionMetrics] : undefined,
+      scoreLossPercent: entry.scoreLossPercent,
+      sectionMetricGainPercent: entry.sectionMetricGainPercent,
+      missionCount: entry.missionCount,
+      luckDetail: entry.luckDetail ? { ...entry.luckDetail } : undefined,
+      slotPowers: entry.slotPowers ? [...entry.slotPowers] : undefined,
+    },
+    selectedAt: options?.selectedAt ?? Date.now(),
+    resolution: options?.resolution,
+  };
+}
+
+export interface PreviousDeckCurrentEval {
+  score: number;
+  power: number;
+  sectionMetric: number;
+  sectionMetrics?: [number, number, number];
+}
+
+export interface ResolveSelectionParams {
+  mission: MissionKey;
+  previousSelection: DeckSelection;
+  sweepEntries: SweepDeckEntry[];
+  previousDeckEval?: PreviousDeckCurrentEval | null;
+}
+
+export interface ResolveSelectionOutput {
+  /** null means base (#1) is now active */
+  nextSelection: DeckSelection | null;
+  /** The resolved active entry from sweepEntries */
+  activeEntry: SweepDeckEntry | null;
+  /** Resolution metadata (stored on RuleResult.selectionResolution and nextSelection.resolution) */
+  resolution: DeckSelectionResolution;
+}
+
+function sortByScoreDesc(list: SweepDeckEntry[]): SweepDeckEntry[] {
+  return [...list].sort((a, b) => b.score - a.score || b.sectionMetric - a.sectionMetric);
+}
+
+function findIntentMatchesOnPareto(
+  paretoEntries: SweepDeckEntry[],
+  baseEntry: SweepDeckEntry,
+  intent: DeckSelectionIntent
+): SweepDeckEntry[] {
+  if (intent.kind === 'count') {
+    const k = intent.targetCount ?? 0;
+    if (k <= 0) return [];
+    const exact = paretoEntries.filter(
+      (e) => e.kind === 'count' && (e.intentCount ?? e.missionCount) === k
+    );
+    if (exact.length > 0) return sortByScoreDesc(exact);
+    // If base #1 itself already satisfies >= k mission members, count:k sweep is skipped because base IS the max-score >=k deck
+    if (baseEntry.missionCount >= k) return [baseEntry];
+    return [];
+  }
+
+  if (intent.kind === 'luck-gp' && intent.targetLuckGP) {
+    const { g, p } = intent.targetLuckGP;
+    const exact = paretoEntries.filter((e) => {
+      if (e.kind !== 'luck-gp') return false;
+      const eg = e.intentLuckGP?.g ?? e.luckDetail?.gaugeCount;
+      const ep = e.intentLuckGP?.p ?? e.luckDetail?.ptCount;
+      return eg === g && ep === p;
+    });
+    if (exact.length > 0) return sortByScoreDesc(exact);
+    if (
+      baseEntry.luckDetail &&
+      baseEntry.luckDetail.gaugeCount >= g &&
+      baseEntry.luckDetail.ptCount >= p
+    ) {
+      return [baseEntry];
+    }
+    return [];
+  }
+
+  if (intent.kind === 'sections') {
+    const maxLoss = Math.max(0, intent.targetLossPercent) + 0.5;
+    const withinCap = paretoEntries.filter(
+      (e) => e.kind !== 'base' && e.scoreLossPercent <= maxLoss
+    );
+    if (withinCap.length > 0) {
+      // Sections intent ("구간최적 <= L%"): highest sectionMetric within cap, tie-break by highest score
+      const best = [...withinCap].sort(
+        (a, b) => b.sectionMetric - a.sectionMetric || b.score - a.score
+      )[0];
+      return [best];
+    }
+    return [];
+  }
+
+  // 'candidates' has no explicit constraint intent -> falls through to dominators -> base
+  return [];
+}
+
+/**
+ * Resolves a previously adopted non-base Pareto deck against a freshly computed Pareto frontier.
+ *
+ * Unified rules:
+ * - Rule 0 (Unchanged): Previous deck still sits on the new Pareto frontier with no intent conflict -> keep quietly.
+ * - Otherwise, single 3-step ladder (highest score within each tier):
+ *   1. Intent match (count / luck-gp / sections ceiling)
+ *   2. Strict dominators of previous deck (evaluated under current box & attribute) -> highest score
+ *   3. Fallback -> highest score on frontier (= base #1) with review prompt
+ */
+export function resolveSelectionAfterSweep(
+  params: ResolveSelectionParams
+): ResolveSelectionOutput {
+  const { mission, previousSelection, sweepEntries, previousDeckEval } = params;
+  const now = Date.now();
+  const SCORE_EPS = 1;
+  const METRIC_EPS = 0.05;
+
+  const paretoEntries = sweepEntries.filter((e) => e.pareto);
+  const baseEntry = paretoEntries.find((e) => e.kind === 'base') ?? paretoEntries[0] ?? null;
+
+  if (!baseEntry) {
+    return {
+      nextSelection: null,
+      activeEntry: null,
+      resolution: {
+        status: 'fallback-base',
+        note: '파레토 결과 없음 · 기준 1위 적용',
+        previousDeckId: previousSelection.deckId,
+        resolvedAt: now,
+      },
+    };
+  }
+
+  // Apples-to-apples evaluation of D_old under the NEW box & NEW attribute
+  const existingInSweep = sweepEntries.find((e) => e.id === previousSelection.deckId) ?? null;
+  const prevEval = existingInSweep
+    ? {
+        score: existingInSweep.score,
+        sectionMetric: existingInSweep.sectionMetric,
+        scoreLossPercent: existingInSweep.scoreLossPercent,
+      }
+    : previousDeckEval
+    ? {
+        score: previousDeckEval.score,
+        sectionMetric: previousDeckEval.sectionMetric,
+        scoreLossPercent:
+          baseEntry.score > 0
+            ? Math.round(((baseEntry.score - previousDeckEval.score) / baseEntry.score) * 10000) / 100
+            : 0,
+      }
+    : null;
+
+  const exactOnPareto = paretoEntries.find((e) => e.id === previousSelection.deckId) ?? null;
+  const intent = previousSelection.intent;
+  const intentLabel = formatSelectionIntent(intent, mission);
+
+  // Strict dominators over D_old under current box & attribute, sorted by score DESC
+  const dominators = prevEval
+    ? sortByScoreDesc(
+        paretoEntries.filter(
+          (e) =>
+            e.id !== previousSelection.deckId &&
+            e.score >= prevEval.score - SCORE_EPS &&
+            e.sectionMetric >= prevEval.sectionMetric - METRIC_EPS &&
+            (e.score > prevEval.score + SCORE_EPS || e.sectionMetric > prevEval.sectionMetric + METRIC_EPS)
+        )
+      )
+    : [];
+  const dominatorIds = dominators.map((e) => e.id);
+  const baseIsDominator = dominators.some((e) => e.kind === 'base');
+
+  const intentMatches = findIntentMatchesOnPareto(paretoEntries, baseEntry, intent);
+
+  // ===== RULE 0: Previous deck still on Pareto with no intent conflict =====
+  if (exactOnPareto) {
+    if (exactOnPareto.kind === 'base') {
+      const resolution: DeckSelectionResolution = {
+        status: 'kept',
+        note: '채택 덱이 새 기준 1위로 승격됨',
+        previousDeckId: previousSelection.deckId,
+        previousDeckStillOnPareto: true,
+        previousDeckEval: prevEval ?? undefined,
+        resolvedAt: now,
+      };
+      return {
+        nextSelection: null,
+        activeEntry: exactOnPareto,
+        resolution,
+      };
+    }
+
+    let hasIntentConflict = false;
+    if (intent.kind === 'count' || intent.kind === 'luck-gp') {
+      hasIntentConflict = intentMatches.length > 0 && intentMatches[0].id !== exactOnPareto.id;
+    } else if (intent.kind === 'sections') {
+      hasIntentConflict = exactOnPareto.scoreLossPercent > intent.targetLossPercent + 1.0;
+    } else {
+      hasIntentConflict = exactOnPareto.scoreLossPercent > intent.targetLossPercent + 5.0;
+    }
+
+    if (!hasIntentConflict) {
+      const resolution: DeckSelectionResolution = {
+        status: 'kept',
+        note: '채택 덱 유지됨',
+        previousDeckId: previousSelection.deckId,
+        previousDeckStillOnPareto: true,
+        previousDeckEval: prevEval ?? undefined,
+        resolvedAt: now,
+      };
+      // Preserve stable saved intent (e.g. don't drift sections ceiling downward when D_old improves)
+      const preservedIntent =
+        exactOnPareto.kind === intent.kind ? intent : buildIntentFromSweepEntry(exactOnPareto);
+      const nextSelection = buildDeckSelectionFromEntry(exactOnPareto, {
+        overrideIntent: preservedIntent,
+        resolution,
+        selectedAt: previousSelection.selectedAt,
+      });
+      return {
+        nextSelection,
+        activeEntry: exactOnPareto,
+        resolution,
+      };
+    }
+  }
+
+  // ===== STEP 1: Intent match (highest score within intent) =====
+  if (intentMatches.length > 0) {
+    const chosen = intentMatches[0];
+    const chosenIsDominator = dominatorIds.includes(chosen.id);
+    const metricDropped = Boolean(
+      prevEval && chosen.sectionMetric < prevEval.sectionMetric - METRIC_EPS
+    );
+
+    let note: string;
+    if (chosen.kind === 'base') {
+      note = baseIsDominator
+        ? `기준 1위가 의도(${intentLabel}) 충족 · 상위 호환`
+        : `기준 1위가 기존 의도(${intentLabel}) 충족`;
+    } else if (exactOnPareto) {
+      note = `의도(${intentLabel}) 추적 · 기존 덱도 파레토 잔존`;
+    } else if (dominators.length >= 2 && chosenIsDominator) {
+      note = `의도(${intentLabel}) 일치 · 상위 호환 ${dominators.length}개 중 채택`;
+    } else if (chosenIsDominator) {
+      note = `의도(${intentLabel}) 업그레이드`;
+    } else {
+      note = `의도(${intentLabel}) 추적`;
+    }
+
+    const resolution: DeckSelectionResolution = {
+      status: 'intent-matched',
+      note,
+      previousDeckId: previousSelection.deckId,
+      previousDeckStillOnPareto: Boolean(exactOnPareto),
+      previousDeckEval: prevEval ?? undefined,
+      dominatorIds: dominatorIds.length ? dominatorIds : undefined,
+      baseIsDominator: baseIsDominator || undefined,
+      needsReview: Boolean(exactOnPareto || metricDropped),
+      resolvedAt: now,
+    };
+
+    if (chosen.kind === 'base') {
+      return {
+        nextSelection: null,
+        activeEntry: chosen,
+        resolution,
+      };
+    }
+
+    const nextIntent =
+      chosen.kind === intent.kind && intent.kind === 'sections'
+        ? intent
+        : buildIntentFromSweepEntry(chosen);
+
+    return {
+      nextSelection: buildDeckSelectionFromEntry(chosen, {
+        overrideIntent: nextIntent,
+        resolution,
+      }),
+      activeEntry: chosen,
+      resolution,
+    };
+  }
+
+  // ===== STEP 2: Strict dominators -> highest total score =====
+  if (dominators.length > 0) {
+    const chosen = dominators[0];
+    const note =
+      chosen.kind === 'base'
+        ? dominators.length >= 2
+          ? `상위 호환 ${dominators.length}개 중 최고 총점 (기준 1위)`
+          : '기준 1위가 기존 채택 덱보다 상위 호환'
+        : dominators.length >= 2
+        ? `상위 호환 ${dominators.length}개 중 최고 총점`
+        : '기존 채택 덱보다 명백한 업그레이드';
+
+    const resolution: DeckSelectionResolution = {
+      status: 'upgraded',
+      note,
+      previousDeckId: previousSelection.deckId,
+      previousDeckStillOnPareto: Boolean(exactOnPareto),
+      previousDeckEval: prevEval ?? undefined,
+      dominatorIds,
+      baseIsDominator: baseIsDominator || undefined,
+      needsReview: dominators.length >= 2,
+      resolvedAt: now,
+    };
+
+    if (chosen.kind === 'base') {
+      return {
+        nextSelection: null,
+        activeEntry: chosen,
+        resolution,
+      };
+    }
+
+    return {
+      nextSelection: buildDeckSelectionFromEntry(chosen, { resolution }),
+      activeEntry: chosen,
+      resolution,
+    };
+  }
+
+  // ===== STEP 3: Fallback -> highest total score on frontier (= base #1) =====
+  const hasAlternatives = paretoEntries.length > 1;
+  const resolution: DeckSelectionResolution = {
+    status: 'fallback-base',
+    note: hasAlternatives
+      ? '파레토 변동 · 기준 1위로 복귀 (재선택 권장)'
+      : '파레토 대안 없음 · 기준 1위로 복귀',
+    previousDeckId: previousSelection.deckId,
+    previousDeckStillOnPareto: Boolean(exactOnPareto),
+    previousDeckEval: prevEval ?? undefined,
+    needsReview: hasAlternatives,
+    resolvedAt: now,
+  };
+
+  return {
+    nextSelection: null,
+    activeEntry: baseEntry,
+    resolution,
+  };
 }

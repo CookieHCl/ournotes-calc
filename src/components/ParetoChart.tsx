@@ -1,4 +1,5 @@
 import React, { useId, useMemo, useState } from 'react';
+import { Check, Pin, RotateCcw } from 'lucide-react';
 import type { MissionKey, SweepDeckEntry } from '../types';
 
 interface ParetoChartProps {
@@ -7,8 +8,13 @@ interface ParetoChartProps {
   missionLabel: string;
   missionColor: string;
   hoveredId: string | null;
+  selectedId: string | null;
+  adoptedId: string | null;
+  dominatorIds?: string[];
+  previousDeckId?: string | null;
   onHover: (id: string | null) => void;
   onSelect: (id: string) => void;
+  onAdopt: (entry: SweepDeckEntry) => void;
 }
 
 const fmtInt = (n: number) => Math.round(n).toLocaleString('ko-KR');
@@ -39,12 +45,18 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
   missionLabel,
   missionColor,
   hoveredId,
+  selectedId,
+  adoptedId,
+  dominatorIds,
+  previousDeckId,
   onHover,
   onSelect,
+  onAdopt,
 }) => {
   const gradId = useId();
   const [xMode, setXMode] = useState<'loss' | 'score'>('loss');
   const [showDominated, setShowDominated] = useState(true);
+  const dominatorSet = useMemo(() => new Set(dominatorIds ?? []), [dominatorIds]);
 
   const paretoEntries = useMemo(() => entries.filter((e) => e.pareto), [entries]);
   const dominatedEntries = useMemo(() => entries.filter((e) => !e.pareto), [entries]);
@@ -180,8 +192,16 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       const hit = entries.find((e) => e.id === hoveredId);
       if (hit) return hit;
     }
+    if (selectedId) {
+      const hit = entries.find((e) => e.id === selectedId);
+      if (hit) return hit;
+    }
+    if (adoptedId) {
+      const hit = entries.find((e) => e.id === adoptedId);
+      if (hit) return hit;
+    }
     return paretoEntries[paretoEntries.length - 1] ?? paretoEntries[0] ?? null;
-  }, [hoveredId, entries, paretoEntries]);
+  }, [hoveredId, selectedId, adoptedId, entries, paretoEntries]);
 
   if (!entries.length) return null;
 
@@ -208,6 +228,20 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
           <span className="pareto-legend-item">
             <span className="pareto-dot" style={{ background: '#c084fc' }} /> 다목적 후보
           </span>
+          {adoptedId && (
+            <span className="pareto-legend-item">
+              <span
+                className="pareto-dot"
+                style={{
+                  background: 'transparent',
+                  border: '2px solid #2dd4bf',
+                  width: 9,
+                  height: 9,
+                }}
+              />{' '}
+              메인 채택
+            </span>
+          )}
           {dominatedEntries.length > 0 && (
             <label className="pareto-legend-item" style={{ cursor: 'pointer', userSelect: 'none' }}>
               <input
@@ -416,7 +450,10 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
           const cx = xToPx(xMode === 'loss' ? e.scoreLossPercent : e.score);
           const cy = yToPx(e.sectionMetric);
           const isBase = e.kind === 'base';
-          const isActive = hoveredId === e.id;
+          const isAdopted = e.id === adoptedId;
+          const isDominator = dominatorSet.has(e.id);
+          const isPrevDeck = Boolean(previousDeckId && e.id === previousDeckId);
+          const isActive = hoveredId === e.id || selectedId === e.id;
           const color = kindColor(e);
           const rankNum = paretoIndexMap.get(e.id) ?? 0;
           const off = labelOffsets.get(e.id) ?? { dx: 0, dy: -11, anchor: 'middle' as const };
@@ -428,13 +465,45 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
               onClick={() => onSelect(e.id)}
             >
               <circle cx={cx} cy={cy} r={14} fill="transparent" />
+              {isAdopted && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={isBase ? 11.5 : 10.2}
+                  fill="rgba(45, 212, 191, 0.16)"
+                  stroke="#2dd4bf"
+                  strokeWidth={2}
+                />
+              )}
+              {!isAdopted && isDominator && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={isBase ? 10.5 : 9}
+                  fill="none"
+                  stroke="#4ade80"
+                  strokeDasharray="2.5 2"
+                  strokeWidth={1.4}
+                />
+              )}
+              {!isAdopted && isPrevDeck && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={9.5}
+                  fill="none"
+                  stroke="#f59e0b"
+                  strokeDasharray="2.5 2"
+                  strokeWidth={1.5}
+                />
+              )}
               {isActive && (
                 <circle
                   cx={cx}
                   cy={cy}
-                  r={isBase ? 12 : 10}
+                  r={isBase ? 13 : 11.5}
                   fill={color}
-                  fillOpacity={0.24}
+                  fillOpacity={0.2}
                   stroke={color}
                   strokeWidth={1.2}
                 />
@@ -451,13 +520,14 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                 x={cx + off.dx}
                 y={cy + off.dy}
                 textAnchor={off.anchor}
-                fill={isActive ? '#ffffff' : isBase ? '#fde68a' : '#e2e8f0'}
-                fontSize={isActive ? '11' : '10'}
+                fill={isAdopted ? '#5eead4' : isActive ? '#ffffff' : isBase ? '#fde68a' : '#e2e8f0'}
+                fontSize={isActive || isAdopted ? '11' : '10'}
                 fontWeight={700}
                 className="tabular"
                 pointerEvents="none"
               >
                 {isBase ? '기준' : `#${rankNum}`}
+                {isAdopted ? ' ★' : ''}
               </text>
             </g>
           );
@@ -525,9 +595,35 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
               </span>
             )}
           </div>
-          <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-            점 클릭 시 해당 덱으로 이동
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            {activeEntry.pareto ? (
+              activeEntry.id === adoptedId ? (
+                <span className="badge badge--adopted">
+                  <Check size={10} /> 메인 사용 중
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className={`btn btn--xs ${activeEntry.kind === 'base' ? '' : 'btn--primary'}`}
+                  onClick={() => onAdopt(activeEntry)}
+                >
+                  {activeEntry.kind === 'base' ? (
+                    <>
+                      <RotateCcw size={11} /> 기준 1위로 복귀
+                    </>
+                  ) : (
+                    <>
+                      <Pin size={11} /> 메인으로 채택
+                    </>
+                  )}
+                </button>
+              )
+            ) : (
+              <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                지배 후보 (파레토 덱만 채택 가능)
+              </span>
+            )}
+          </div>
         </div>
       )}
     </div>

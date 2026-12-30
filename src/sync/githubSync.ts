@@ -95,6 +95,15 @@ export function compactResultsForCloud(
             slotPowers: undefined,
           }))
         : undefined,
+      selectedDeck: r.selectedDeck
+        ? {
+            ...r.selectedDeck,
+            snapshot: {
+              ...r.selectedDeck.snapshot,
+              slotPowers: undefined,
+            },
+          }
+        : r.selectedDeck,
     };
   }
   return out;
@@ -144,15 +153,44 @@ export function mergeCloudPayload(
         if (rAt > lAt) {
           mergedResults[rid] = rRes;
           changedFromRemote = true;
-        } else if (
-          rAt === lAt &&
-          lRes?.diff &&
-          rRes.diff &&
-          rRes.diff.acknowledged &&
-          !lRes.diff.acknowledged
-        ) {
-          mergedResults[rid] = { ...lRes, diff: { ...lRes.diff, acknowledged: true } };
-          changedFromRemote = true;
+        } else if (rAt === lAt && lRes) {
+          let nextRes = lRes;
+          let updated = false;
+          const lSelAt = lRes.selectedDeckUpdatedAt ?? 0;
+          const rSelAt = rRes.selectedDeckUpdatedAt ?? 0;
+          if (rSelAt > lSelAt) {
+            nextRes = {
+              ...nextRes,
+              selectedDeck: rRes.selectedDeck ?? null,
+              selectedDeckUpdatedAt: rSelAt,
+              selectionResolution: rRes.selectionResolution ?? null,
+            };
+            updated = true;
+          }
+          if (
+            nextRes.diff &&
+            rRes.diff &&
+            rRes.diff.acknowledged &&
+            !nextRes.diff.acknowledged
+          ) {
+            nextRes = { ...nextRes, diff: { ...nextRes.diff, acknowledged: true } };
+            updated = true;
+          }
+          if (
+            nextRes.selectionResolution?.needsReview &&
+            rRes.selectionResolution &&
+            !rRes.selectionResolution.needsReview
+          ) {
+            nextRes = {
+              ...nextRes,
+              selectionResolution: { ...nextRes.selectionResolution, needsReview: false },
+            };
+            updated = true;
+          }
+          if (updated) {
+            mergedResults[rid] = nextRes;
+            changedFromRemote = true;
+          }
         }
       }
     }
