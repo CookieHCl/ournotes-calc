@@ -659,6 +659,191 @@ textarea {
   color: #fde68a;
 }
 
+/* ===== Stage-2 Hybrid Pareto Sweep UI ===== */
+.sweep-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.22);
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.sweep-strip--running {
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.11);
+}
+
+.sweep-strip--muted {
+  color: var(--text-muted);
+  background: rgba(148, 163, 184, 0.07);
+  border-color: rgba(148, 163, 184, 0.15);
+}
+
+.sweep-strip__text {
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.sweep-config-box {
+  background: var(--bg-inset);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 10px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.sweep-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sweep-row {
+  display: grid;
+  grid-template-columns: minmax(260px, 1fr) minmax(240px, 340px);
+  gap: 14px;
+  align-items: center;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+
+.sweep-row--base {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.08) 0%, var(--bg-inset) 55%);
+}
+
+.sweep-row--dominated {
+  opacity: 0.68;
+}
+
+.sweep-row--active {
+  border-color: rgba(56, 189, 248, 0.75);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
+/* Interactive Pareto Scatter / Frontier Chart */
+.pareto-chart-card {
+  background: var(--bg-inset);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pareto-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pareto-chart-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.pareto-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pareto-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.pareto-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+.pareto-inspector {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.pareto-inspector__main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.sweep-row__info {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.sweep-row__badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.sweep-row__metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.sweep-row__metric-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.sweep-row__metric-val {
+  font-size: 14px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.sweep-row__sub {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.sweep-row__deck {
+  min-width: 0;
+}
+
 /* ===== Modals & Drawers ===== */
 .modal-backdrop {
   position: fixed;
@@ -814,6 +999,42 @@ textarea {
 .seg-btn--active {
   background: var(--accent-bg);
   color: #7dd3fc;
+}
+
+/* Mission Member Requirement Box */
+.mission-req-box {
+  background: var(--bg-inset);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: 10px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mission-req-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mission-req-group--divider {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.mission-req-chars {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.mission-req-note {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(148, 163, 184, 0.22);
 }
 
 /* JUST Snap-Count Preview Box */
@@ -1492,6 +1713,9 @@ textarea {
     justify-content: space-between;
   }
   .diff-compare {
+    grid-template-columns: 1fr;
+  }
+  .sweep-row {
     grid-template-columns: 1fr;
   }
   .box-sort-group {

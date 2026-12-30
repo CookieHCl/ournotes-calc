@@ -168,8 +168,11 @@ export interface RuleSettings {
   // COMBO minimum opening bonus
   minComboBonus: number; // default 1 (1 = unlimited)
 
-  // GEKISO skill members minimum [COMBO, LUCK, JUST]
+  // GEKISO skill members minimum [COMBO, LUCK(legacy), JUST]
   minMissionMembers: [number, number, number];
+  // LUCK-specific minimum members (excludes 11003 LIFE-bonus gauge from count, keeps in search!)
+  minLuckGaugeMembers: number; // 11001 gauge UP minimum
+  minLuckPtMembers: number; // 11002 direct LUCK pt minimum
 
   // Advanced skill roles (optional raw Haneoka skillRoles)
   skillRoles: Record<string, unknown> | null;
@@ -199,6 +202,12 @@ export interface RuleSettings {
   timeLimitMs: number | null; // default null (proven) or ms
   k: number; // default 1 (fast exact proof), user can pick 1..5
   chartWeights: Record<string, number>; // optional per-chart weight override
+
+  // Stage-2 automatic hybrid gekiso sweep (count/LUCK B-plan + arenaCandidates + adaptive tighterLossProof sections -> Pareto)
+  autoSweep: boolean; // default true
+  sweepSectionMaxLossPercent: number; // default JUST=25, COMBO=25, LUCK=25 (0 = skip sections)
+  /** @deprecated Legacy multi-cap array kept optional for automatic migration */
+  sweepSectionLossPercents?: number[];
 }
 
 // ===== Engine Result & Diff Types =====
@@ -299,6 +308,34 @@ export interface DeckDiff {
   acknowledged: boolean;
 }
 
+export interface SweepLuckDetail {
+  gaugeCount: number; // 11001 gauge UP count
+  ptCount: number; // 11002 direct LUCK pt count
+  lifeGaugeCount: number; // 11003 LIFE bonus gauge (NOT counted as LUCK!)
+  powerIndex: number; // G * M contribution estimate
+}
+
+export interface SweepDeckEntry {
+  id: string;
+  label: string;
+  sources: string[];
+  kind: 'base' | 'count' | 'luck-gp' | 'sections' | 'candidates';
+  members: string[]; // slot 0 = leader
+  snaps: (string | null)[];
+  power: number;
+  slotPowers?: number[];
+  score: number;
+  scoreDelta: number;
+  scoreLossPercent: number;
+  sectionMetric: number; // real WASM section metric average (JUST count / COMBO / LUCK pt)
+  sectionMetrics?: [number, number, number];
+  sectionMetricGainPercent: number;
+  missionCount: number; // JUST/COMBO count; for LUCK = gaugeCount + ptCount (excludes 11003)
+  luckDetail?: SweepLuckDetail;
+  proven: boolean;
+  pareto: boolean;
+}
+
 export interface RuleResult {
   ruleId: RuleId;
   bandId: BandId;
@@ -315,6 +352,12 @@ export interface RuleResult {
   hits: EngineHit[];
   battleRows?: BattleRow[];
   appliedJustWindowMs?: number;
+  baseSectionMetric?: number;
+  baseSectionMetrics?: [number, number, number];
+  sweepStatus?: 'idle' | 'running' | 'done' | 'error';
+  sweepStageText?: string;
+  sweepEntries?: SweepDeckEntry[];
+  sweepElapsedMs?: number;
   computedAt: number;
   error?: string;
   diff?: DeckDiff | null;

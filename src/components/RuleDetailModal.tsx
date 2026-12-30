@@ -1,10 +1,12 @@
-import React from 'react';
-import { Check, Crown, Swords, X } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Check, Crown, Layers, Loader2, Swords, X } from 'lucide-react';
 import { haneokaAssetUrl, pickLocalized } from '../haneoka/api';
+import { computeDeckDiff } from '../haneoka/defaults';
 import { getBaseJustMs } from '../haneoka/justSnaps';
-import type { ChangeReason, HaneokaCatalog, RuleResult, RuleSettings } from '../types';
+import type { ChangeReason, DeckSnapshot, HaneokaCatalog, MissionKey, RuleResult, RuleSettings, SweepDeckEntry } from '../types';
 import { MISSION_ORDER } from '../types';
 import { DeckStrip, DISPLAY_SLOT_ORDER } from './DeckStrip';
+import { ParetoChart } from './ParetoChart';
 
 const SEAT_LABELS: Record<number, string> = {
   1: '좌 1',
@@ -37,6 +39,12 @@ const fmtNum = (n: number | undefined) =>
 
 const fmtPct = (n: number) => `${(n * 100).toFixed(1)}%`;
 
+const fmtSectionMetric = (mission: MissionKey, n: number | undefined) => {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
+  if (mission === 'luck') return `${Math.round(n).toLocaleString('ko-KR')}pt`;
+  return n >= 1000 ? Math.round(n).toLocaleString('ko-KR') : n.toFixed(1);
+};
+
 function cardName(catalog: HaneokaCatalog, key: string | null): string {
   if (!key) return '없음';
   const id = Number(key.replace(/^[ms]/, ''));
@@ -63,6 +71,159 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
   const topHit = result.hits[0];
   const baseJustMs = getBaseJustMs(catalog);
   const diff = result.diff;
+  const sweepEntries = result.sweepEntries ?? [];
+  const paretoEntries = sweepEntries.filter((e) => e.pareto);
+  const dominatedEntries = sweepEntries.filter((e) => !e.pareto);
+  const baseEntry = paretoEntries.find((e) => e.kind === 'base') ?? paretoEntries[0];
+  const baseSnapshot: DeckSnapshot | null = baseEntry
+    ? {
+        leader: baseEntry.members[0],
+        members: baseEntry.members,
+        snaps: baseEntry.snaps,
+        score: baseEntry.score,
+        power: baseEntry.power,
+      }
+    : null;
+
+  const [hoveredSweepId, setHoveredSweepId] = useState<string | null>(null);
+  const [selectedSweepId, setSelectedSweepId] = useState<string | null>(null);
+  const sweepRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const dominatedDetailsRef = useRef<HTMLDetailsElement | null>(null);
+
+  const handleSelectSweepEntry = (id: string) => {
+    const entry = sweepEntries.find((e) => e.id === id);
+    if (entry && !entry.pareto && dominatedDetailsRef.current) {
+      dominatedDetailsRef.current.open = true;
+    }
+    setSelectedSweepId(id);
+    window.requestAnimationFrame(() => {
+      const el = sweepRowRefs.current.get(id);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+  };
+
+  const renderSweepCard = (entry: SweepDeckEntry, idx: number, showDiffVsBase: boolean) => {
+    const isBase = entry.kind === 'base';
+    const isHighlighted = hoveredSweepId === entry.id || selectedSweepId === entry.id;
+    const vsBaseDiff =
+      showDiffVsBase && !isBase && baseSnapshot
+        ? computeDeckDiff(
+            baseSnapshot,
+            {
+              leader: entry.members[0],
+              members: entry.members,
+              snaps: entry.snaps,
+              score: entry.score,
+              power: entry.power,
+            },
+            'settings'
+          )
+        : null;
+    const extraSources = entry.sources.filter((s) => s !== entry.label);
+
+    return (
+      <div
+        key={entry.id}
+        ref={(el) => {
+          if (el) sweepRowRefs.current.set(entry.id, el);
+          else sweepRowRefs.current.delete(entry.id);
+        }}
+        onMouseEnter={() => setHoveredSweepId(entry.id)}
+        onMouseLeave={() => setHoveredSweepId((prev) => (prev === entry.id ? null : prev))}
+        className={`sweep-row ${isBase ? 'sweep-row--base' : ''} ${!entry.pareto ? 'sweep-row--dominated' : ''} ${
+          isHighlighted ? 'sweep-row--active' : ''
+        }`}
+      >
+        <div className="sweep-row__info">
+          <div className="sweep-row__badges">
+            <span
+              className={`badge ${
+                isBase
+                  ? 'badge--changed'
+                  : entry.kind === 'sections'
+                  ? 'badge--ok'
+                  : entry.kind === 'candidates'
+                  ? 'badge--muted'
+                  : 'badge--info'
+              }`}
+              style={entry.kind === 'candidates' ? { color: '#d8b4fe', borderColor: 'rgba(192,132,252,0.35)' } : undefined}
+            >
+              {isBase ? '기준 1위' : `#${idx + 1} ${entry.label}`}
+            </span>
+            {!entry.proven && <span className="badge badge--muted">미증명</span>}
+            {extraSources.map((src) => (
+              <span key={src} className="rule-chip">
+                +{src}
+              </span>
+            ))}
+          </div>
+
+          <div className="sweep-row__metrics tabular">
+            <div>
+              <div className="sweep-row__metric-label">평균 총점</div>
+              <div className="sweep-row__metric-val">
+                {fmtNum(entry.score)}
+                {!isBase && (
+                  <span
+                    className={entry.scoreDelta >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}
+                    style={{ fontSize: 11.5, marginLeft: 6 }}
+                  >
+                    {entry.scoreDelta >= 0 ? '+' : ''}
+                    {fmtNum(entry.scoreDelta)} ({entry.scoreLossPercent > 0 ? `-${entry.scoreLossPercent.toFixed(1)}%` : `+${Math.abs(entry.scoreLossPercent).toFixed(1)}%`})
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <div className="sweep-row__metric-label">실제 {missionMeta.label} 구간 점수</div>
+              <div className="sweep-row__metric-val" style={{ color: missionMeta.color }}>
+                {fmtSectionMetric(result.mission, entry.sectionMetric)}
+                {!isBase && (
+                  <span
+                    className={entry.sectionMetricGainPercent >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}
+                    style={{ fontSize: 11.5, marginLeft: 6 }}
+                  >
+                    ({entry.sectionMetricGainPercent >= 0 ? '+' : ''}
+                    {entry.sectionMetricGainPercent.toFixed(1)}%)
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="sweep-row__sub tabular">
+            <span>종합력 {fmtNum(entry.power)}</span>
+            {entry.sectionMetrics && (
+              <span>
+                1·2·3구간 [{entry.sectionMetrics.map((v) => fmtSectionMetric(result.mission, v)).join(' / ')}]
+              </span>
+            )}
+            {result.mission === 'luck' && entry.luckDetail ? (
+              <span>
+                게이지 {entry.luckDetail.gaugeCount} · pt직접 {entry.luckDetail.ptCount}
+                {entry.luckDetail.lifeGaugeCount > 0
+                  ? ` · LIFE보너스(미포함) ${entry.luckDetail.lifeGaugeCount}`
+                  : ''}
+              </span>
+            ) : (
+              <span>{missionMeta.label} 멤버 {entry.missionCount}명</span>
+            )}
+          </div>
+        </div>
+
+        <div className="sweep-row__deck">
+          <DeckStrip
+            catalog={catalog}
+            members={entry.members}
+            snaps={entry.snaps}
+            diff={vsBaseDiff}
+            highlightDiff={Boolean(vsBaseDiff)}
+          />
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -162,8 +323,11 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               <div className="settings-section__title">
                 <span>추천 1위 편성 상세</span>
                 <span className="tabular" style={{ fontSize: 12, color: 'var(--text-dim)' }}>
-                  평균 점수 {fmtNum(topHit.score?.mean ?? topHit.key)} · 종합력 {fmtNum(topHit.power)} · 계산{' '}
-                  {(result.elapsedMs / 1000).toFixed(2)}s
+                  평균 점수 {fmtNum(topHit.score?.mean ?? topHit.key)} · 종합력 {fmtNum(topHit.power)}
+                  {result.baseSectionMetric !== undefined && result.baseSectionMetric > 0
+                    ? ` · ${missionMeta.label} ${fmtSectionMetric(result.mission, result.baseSectionMetric)}`
+                    : ''}{' '}
+                  · 계산 {(result.elapsedMs / 1000).toFixed(2)}s
                   {result.appliedJustWindowMs
                     ? ` · JUST ±${result.appliedJustWindowMs.toFixed(1)}ms (+${Math.round(
                         (result.appliedJustWindowMs / baseJustMs - 1) * 100
@@ -235,6 +399,66 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
             </div>
           ) : (
             <div className="empty-rule-body">조건을 만족하는 편성이 없습니다.</div>
+          )}
+
+          {/* Stage-2 Hybrid Pareto Tradeoff Staircase */}
+          {result.status === 'done' && (result.sweepStatus === 'running' || paretoEntries.length > 0) && (
+            <div className="settings-section" style={{ borderColor: 'rgba(56, 189, 248, 0.35)' }}>
+              <div className="settings-section__title">
+                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Layers size={15} color="#38bdf8" />
+                  격주 단계별 파레토 비교 (총점 vs 실제 {missionMeta.label} 점수)
+                </span>
+                <span className="tabular" style={{ fontSize: 11.5, color: 'var(--text-dim)' }}>
+                  {result.sweepStatus === 'running' ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#7dd3fc' }}>
+                      <Loader2 size={12} className="spin" /> {result.sweepStageText || '2단계 탐색 중…'}
+                    </span>
+                  ) : (
+                    <>
+                      파레토 {paretoEntries.length}덱
+                      {dominatedEntries.length > 0 ? ` · 지배 후보 ${dominatedEntries.length}덱` : ''}
+                      {result.sweepElapsedMs ? ` · 2단계 ${(result.sweepElapsedMs / 1000).toFixed(1)}s` : ''}
+                    </>
+                  )}
+                </span>
+              </div>
+
+              <div style={{ fontSize: 11.5, color: 'var(--text-dim)', lineHeight: 1.5 }}>
+                {result.mission === 'luck'
+                  ? '기준 덱 대비 LUCK 기여도가 높은 모든 (게이지+pt) 조합(B안 · LIFE보너스 11003 카운트 제외), 다목적 후보(arenaCandidates), 그리고 최대 손실부터 실제 손실 아래로 자동 점프(tighterLossProof)하는 구간최적 결과를 공식 엔진으로 실측해 파레토 최적 덱만 정리했습니다.'
+                  : `기준 덱에서 ${missionMeta.label} 인원 +1명~최대명수 스윕, 다목적 후보(arenaCandidates), 그리고 최대 손실부터 실제 손실 아래로 자동 점프(tighterLossProof)하는 구간최적 결과를 공식 엔진으로 실측해 파레토 최적 덱만 정리했습니다.`}
+              </div>
+
+              {sweepEntries.length > 0 && (
+                <ParetoChart
+                  entries={sweepEntries}
+                  mission={result.mission}
+                  missionLabel={missionMeta.label}
+                  missionColor={missionMeta.color}
+                  hoveredId={hoveredSweepId}
+                  onHover={setHoveredSweepId}
+                  onSelect={handleSelectSweepEntry}
+                />
+              )}
+
+              {paretoEntries.length > 0 && (
+                <div className="sweep-list">
+                  {paretoEntries.map((entry, idx) => renderSweepCard(entry, idx, true))}
+                </div>
+              )}
+
+              {dominatedEntries.length > 0 && (
+                <details ref={dominatedDetailsRef} style={{ marginTop: 4 }}>
+                  <summary style={{ fontSize: 12, color: 'var(--text-dim)', cursor: 'pointer' }}>
+                    완전 지배된 후보 {dominatedEntries.length}개 보기 (총점·{missionMeta.label} 점수 모두 상위 덱에 밀림)
+                  </summary>
+                  <div className="sweep-list" style={{ marginTop: 10 }}>
+                    {dominatedEntries.map((entry, idx) => renderSweepCard(entry, idx, true))}
+                  </div>
+                </details>
+              )}
+            </div>
           )}
 
           {/* Battle Simulation Matchup Table */}

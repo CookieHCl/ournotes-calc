@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Copy, RotateCcw, Sparkles, X } from 'lucide-react';
 import { buildTheoreticalBox, getBandExpertSongs, haneokaAssetUrl, pickLocalized } from '../haneoka/api';
-import { createDefaultRuleSettings } from '../haneoka/defaults';
+import { createDefaultRuleSettings, getDefaultSweepMaxLossPercent, normalizeSweepMaxLossPercent } from '../haneoka/defaults';
+import { clampRuleMissionSettings, computeRuleMissionCaps } from '../haneoka/gekisoSweep';
 import { resolveJustWindow } from '../haneoka/justSnaps';
 import type {
   BandId,
@@ -36,13 +37,31 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
   onCopyToSameMission,
   onClose,
 }) => {
-  const [draft, setDraft] = useState<RuleSettings>(() => structuredClone(settings));
+  const [draft, setDraft] = useState<RuleSettings>(() => {
+    const cloned = structuredClone(settings);
+    const initBox = cloned.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
+    const initBandMembers = initBox.members.filter(
+      (m) => catalog.members[String(m.cardId)]?.bandId === bandId
+    );
+    return clampRuleMissionSettings(catalog, mission, initBandMembers, cloned);
+  });
   const [bindMember, setBindMember] = useState('');
   const [bindSnap, setBindSnap] = useState('');
   const [rawSkillRoles, setRawSkillRoles] = useState(() =>
     settings.skillRoles ? JSON.stringify(settings.skillRoles, null, 2) : ''
   );
   const [skillRolesErr, setSkillRolesErr] = useState('');
+  const defaultMaxLoss = useMemo(() => getDefaultSweepMaxLossPercent(mission), [mission]);
+  const [maxLossText, setMaxLossText] = useState(() => {
+    const v = settings.sweepSectionMaxLossPercent ?? getDefaultSweepMaxLossPercent(mission);
+    return v > 0 ? String(v) : '';
+  });
+
+  const parseMaxLossText = (text: string): number => {
+    const trimmed = text.trim();
+    if (!trimmed) return 0;
+    return normalizeSweepMaxLossPercent(Number(trimmed), 0);
+  };
 
   const band = catalog.bands[String(bandId)];
   const bandName = band ? pickLocalized(band.bandName, `Band ${bandId}`) : `Band ${bandId}`;
@@ -54,17 +73,40 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
     [catalog, server, draft.scope, box]
   );
 
+  const effectiveBandBoxMembers = useMemo(
+    () => effectiveBox.members.filter((m) => catalog.members[String(m.cardId)]?.bandId === bandId),
+    [effectiveBox.members, catalog.members, bandId]
+  );
+
   const bandMembers = useMemo(
     () =>
-      effectiveBox.members
-        .filter((m) => catalog.members[String(m.cardId)]?.bandId === bandId)
+      effectiveBandBoxMembers
         .map((m) => ({
           ...m,
           card: catalog.members[String(m.cardId)],
         }))
         .sort((a, b) => getRarityRank(b.card?.rarity) - getRarityRank(a.card?.rarity) || a.cardId - b.cardId),
-    [effectiveBox.members, catalog.members, bandId]
+    [effectiveBandBoxMembers, catalog.members]
   );
+
+  const missionCaps = useMemo(
+    () => computeRuleMissionCaps(catalog, mission, effectiveBandBoxMembers, draft),
+    [catalog, mission, effectiveBandBoxMembers, draft]
+  );
+
+  useEffect(() => {
+    setDraft((prev) => clampRuleMissionSettings(catalog, mission, effectiveBandBoxMembers, prev));
+  }, [
+    catalog,
+    mission,
+    effectiveBandBoxMembers,
+    draft.leader,
+    draft.requiredMembers,
+    draft.excludedMembers,
+    draft.bindings,
+    draft.scope,
+    draft.unknownPolicy,
+  ]);
 
   const availableSnaps = useMemo(
     () =>
@@ -115,7 +157,13 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
         return;
       }
     }
-    onSave({ ...draft, skillRoles: parsedRoles }, runNow);
+    const parsedMaxLoss = parseMaxLossText(maxLossText);
+    const clamped = clampRuleMissionSettings(catalog, mission, effectiveBandBoxMembers, {
+      ...draft,
+      skillRoles: parsedRoles,
+      sweepSectionMaxLossPercent: parsedMaxLoss,
+    });
+    onSave(clamped, runNow);
   };
 
   const maxSelectableJustSnaps = Math.min(5, resolvedJust.eligibleSnaps.length);
@@ -153,7 +201,7 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
             }}
           >
             <span>
-              <strong>패시브 고정:</strong> {bandName} EXPERT 전곡 ({songCount}곡) · 다곡 공용 덱 · All Perfect · 자동 샘플링
+              <strong>패시브 고정:</strong> {bandName} EXPERT 전곡 ({songCount}곡) · 다곡 공용 덱 · All Perfect · 자동 샘플링 · 타임아웃 없음
             </span>
             <span className="badge badge--muted">Haneoka 기본 동일</span>
           </div>
@@ -184,31 +232,75 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
             </div>
 
             {draft.mode === 'score' && (
-              <div className="field">
-                <span className="field-label">구간별 가정 순위 (1~3구간)</span>
-                <div className="field-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
-                  {[0, 1, 2].map((idx) => (
-                    <div className="field" key={idx}>
-                      <span className="field-label">{idx + 1}구간</span>
-                      <select
-                        className="select"
-                        value={draft.ranks[idx]}
-                        onChange={(e) => {
-                          const next = [...draft.ranks] as [number, number, number];
-                          next[idx] = Number(e.target.value);
-                          update({ ranks: next });
-                        }}
-                      >
-                        {[1, 2, 3, 4, 5].map((r) => (
-                          <option key={r} value={r}>
-                            {r}위
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                  ))}
+              <>
+                <div className="field">
+                  <span className="field-label">구간별 가정 순위 (1~3구간)</span>
+                  <div className="field-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
+                    {[0, 1, 2].map((idx) => (
+                      <div className="field" key={idx}>
+                        <span className="field-label">{idx + 1}구간</span>
+                        <select
+                          className="select"
+                          value={draft.ranks[idx]}
+                          onChange={(e) => {
+                            const next = [...draft.ranks] as [number, number, number];
+                            next[idx] = Number(e.target.value);
+                            update({ ranks: next });
+                          }}
+                        >
+                          {[1, 2, 3, 4, 5].map((r) => (
+                            <option key={r} value={r}>
+                              {r}위
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
+
+                {/* Stage-2 Hybrid Automatic GEKISO Sweep Settings */}
+                <div className="sweep-config-box">
+                  <label
+                    className="field-label"
+                    style={{ justifyContent: 'flex-start', cursor: 'pointer', color: '#e2e8f0' }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={draft.autoSweep}
+                      onChange={(e) => update({ autoSweep: e.target.checked })}
+                    />
+                    2단계 자동 격주 확장 탐색 (하이브리드 B안 · 파레토 비교)
+                  </label>
+                  {draft.autoSweep && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-dim)', lineHeight: 1.45 }}>
+                        {mission === 'luck'
+                          ? '1단계 최고점 덱 계산 직후 ① B안 (게이지+pt) 스윕(11003 제외) ② 다목적 후보(arenaCandidates) ③ 아래 최대 손실에서 실제 손실 바로 아래로 자동 점프(tighterLossProof)하는 구간최적 탐색을 병합해 공식 엔진 실측 LUCK pt 파레토 덱을 자동 생성합니다.'
+                          : `1단계 최고점 덱 계산 직후 ① ${missionMeta.label} 인원 +1명~최대명수 스윕 ② 다목적 후보(arenaCandidates) ③ 아래 최대 손실에서 실제 손실 바로 아래로 자동 점프(tighterLossProof)하는 구간최적 탐색을 병합해 공식 엔진 실측 ${missionMeta.label} 파레토 덱을 자동 생성합니다.`}
+                      </div>
+                      <div className="field">
+                        <span className="field-label">
+                          <span>구간최적(sections) 적응형 파레토 최대 손실 상한 (%, 0 또는 비우면 생략)</span>
+                          <span className="tabular" style={{ color: '#7dd3fc' }}>
+                            기본: {defaultMaxLoss}%
+                          </span>
+                        </span>
+                        <input
+                          className="input tabular"
+                          type="number"
+                          min={0}
+                          max={95}
+                          step={1}
+                          placeholder={`비우면 구간최적 생략 (기본 ${defaultMaxLoss}%)`}
+                          value={maxLossText}
+                          onChange={(e) => setMaxLossText(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
             )}
 
             {draft.mode === 'sections' && (
@@ -579,10 +671,15 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
             </div>
           )}
 
-          {/* 3. Team Requirements (COMBO / Mission Members) */}
+          {/* 3. Team Requirements (Mission-Specific Only + Real-Time Caps) */}
           <div className="settings-section">
             <div className="settings-section__title">
               <span>{mission === 'just' ? '3.' : '2.'} 팀 요구 조건</span>
+              <span className="badge badge--info tabular">
+                {mission === 'luck'
+                  ? `LUCK 가능 ${missionCaps.eligibleCharCount}명 · 최대 합산 ${missionCaps.luck?.maxCombinedGP ?? 0}명`
+                  : `가능 캐릭 ${missionCaps.eligibleCharCount}명 · 최대 ${missionCaps.maxCount}명`}
+              </span>
             </div>
 
             {mission === 'combo' && (
@@ -599,39 +696,172 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
               </div>
             )}
 
-            <div className="field">
-              <span className="field-label">
-                격주 스킬 보유 멤버 최소 인원 (합계 {draft.minMissionMembers.reduce((a, b) => a + b, 0)} / 5)
-              </span>
-              <div className="field-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
-                {(
-                  [
-                    [0, 'COMBO'],
-                    [2, 'JUST'],
-                    [1, 'LUCK'],
-                  ] as const
-                ).map(([idx, label]) => (
-                  <div className="field" key={idx}>
-                    <span className="field-label">{label} 멤버 ≥</span>
-                    <select
-                      className="select tabular"
-                      value={draft.minMissionMembers[idx]}
-                      onChange={(e) => {
-                        const next = [...draft.minMissionMembers] as [number, number, number];
-                        next[idx] = Number(e.target.value);
-                        update({ minMissionMembers: next });
-                      }}
+            {(mission === 'just' || mission === 'combo') && (() => {
+              const missionIdx = mission === 'combo' ? 0 : 2;
+              const currentVal = draft.minMissionMembers[missionIdx];
+              return (
+                <div className="mission-req-box">
+                  <div className="field-label">
+                    <span>{missionMeta.label} 격주 스킬 멤버 최소 인원</span>
+                    <span
+                      className="tabular"
+                      style={{ color: missionCaps.maxCount > 0 ? '#7dd3fc' : 'var(--text-muted)' }}
                     >
-                      {[0, 1, 2, 3, 4, 5].map((n) => (
-                        <option key={n} value={n}>
-                          {n}명
-                        </option>
-                      ))}
-                    </select>
+                      가능 캐릭 {missionCaps.eligibleCharCount}명 · 최대 {missionCaps.maxCount}명
+                    </span>
                   </div>
-                ))}
-              </div>
-            </div>
+
+                  <div className="snap-stepper">
+                    {[0, 1, 2, 3, 4, 5].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        disabled={n > missionCaps.maxCount}
+                        className={`snap-step-btn ${currentVal === n ? 'snap-step-btn--active' : ''}`}
+                        onClick={() =>
+                          update({
+                            minMissionMembers: mission === 'combo' ? [n, 0, 0] : [0, 0, n],
+                          })
+                        }
+                      >
+                        {n === 0 ? '제한 없음' : `${n}명 이상`}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="mission-req-chars">
+                    {missionCaps.eligibleCharNames.length > 0 ? (
+                      <>
+                        <span>
+                          현재 조건 가능 캐릭 ({missionCaps.eligibleCharCount}명):{' '}
+                          <strong style={{ color: '#e2e8f0' }}>
+                            {missionCaps.eligibleCharNames.join(', ')}
+                          </strong>
+                        </span>
+                        {missionCaps.maxCount < missionCaps.eligibleCharCount && (
+                          <span style={{ color: '#fbbf24' }}>
+                            {' '}· 고정된 비-{missionMeta.label} 멤버로 최대 {missionCaps.maxCount}명까지 선택 가능
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span>현재 조건에서 사용 가능한 {missionMeta.label} 격주 스킬 멤버가 없습니다.</span>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
+            {mission === 'luck' && missionCaps.luck && (() => {
+              const lk = missionCaps.luck;
+              return (
+                <div className="mission-req-box">
+                  {/* LUCK Gauge UP (11001) */}
+                  <div className="mission-req-group">
+                    <div className="field-label">
+                      <span>LUCK 게이지 UP 최소 인원</span>
+                      <span
+                        className="tabular"
+                        style={{ color: lk.maxGauge > 0 ? '#7dd3fc' : 'var(--text-muted)' }}
+                      >
+                        가능 캐릭 {lk.availableGaugeChars}명 · 최대 {lk.maxGauge}명
+                      </span>
+                    </div>
+
+                    <div className="snap-stepper">
+                      {[0, 1, 2, 3, 4, 5].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          disabled={n > lk.maxGauge}
+                          className={`snap-step-btn ${draft.minLuckGaugeMembers === n ? 'snap-step-btn--active' : ''}`}
+                          onClick={() =>
+                            update({ minLuckGaugeMembers: n, minMissionMembers: [0, 0, 0] })
+                          }
+                        >
+                          {n === 0 ? '제한 없음' : `${n}명 이상`}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="mission-req-chars">
+                      {lk.gaugeCharNames.length > 0 ? (
+                        <>
+                          <span>
+                            가능 캐릭 ({lk.availableGaugeChars}명):{' '}
+                            <strong style={{ color: '#e2e8f0' }}>{lk.gaugeCharNames.join(', ')}</strong>
+                          </span>
+                          {lk.maxGauge < lk.availableGaugeChars && (
+                            <span style={{ color: '#fbbf24' }}>
+                              {draft.minLuckPtMembers > 0
+                                ? ` · pt ${draft.minLuckPtMembers}명과 캐릭터 중복/슬롯 제한으로 최대 ${lk.maxGauge}명`
+                                : ` · 고정 멤버 슬롯 제한으로 최대 ${lk.maxGauge}명`}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span>현재 조건에서 사용 가능한 LUCK 게이지 UP 멤버가 없습니다.</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* LUCK Direct pt (11002) */}
+                  <div className="mission-req-group mission-req-group--divider">
+                    <div className="field-label">
+                      <span>LUCK pt 직접 획득 최소 인원</span>
+                      <span
+                        className="tabular"
+                        style={{ color: lk.maxPt > 0 ? '#f472b6' : 'var(--text-muted)' }}
+                      >
+                        가능 캐릭 {lk.availablePtChars}명 · 최대 {lk.maxPt}명
+                      </span>
+                    </div>
+
+                    <div className="snap-stepper">
+                      {[0, 1, 2, 3, 4, 5].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          disabled={n > lk.maxPt}
+                          className={`snap-step-btn ${draft.minLuckPtMembers === n ? 'snap-step-btn--active' : ''}`}
+                          onClick={() =>
+                            update({ minLuckPtMembers: n, minMissionMembers: [0, 0, 0] })
+                          }
+                        >
+                          {n === 0 ? '제한 없음' : `${n}명 이상`}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="mission-req-chars">
+                      {lk.ptCharNames.length > 0 ? (
+                        <>
+                          <span>
+                            가능 캐릭 ({lk.availablePtChars}명):{' '}
+                            <strong style={{ color: '#e2e8f0' }}>{lk.ptCharNames.join(', ')}</strong>
+                          </span>
+                          {lk.maxPt < lk.availablePtChars && (
+                            <span style={{ color: '#fbbf24' }}>
+                              {draft.minLuckGaugeMembers > 0
+                                ? ` · 게이지 ${draft.minLuckGaugeMembers}명과 캐릭터 중복/슬롯 제한으로 최대 ${lk.maxPt}명`
+                                : ` · 고정 멤버 슬롯 제한으로 최대 ${lk.maxPt}명`}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span>현재 조건에서 사용 가능한 LUCK pt 직접 획득 멤버가 없습니다.</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="mission-req-note">
+                    1회성 LIFE보너스 게이지 스킬은 LUCK 인원 카운트에서 제외됩니다 (검색 풀에는 정상 포함 · 현재 가능 캐릭{' '}
+                    <strong className="tabular">{lk.availableLifeGaugeChars}명</strong>
+                    {lk.lifeGaugeCharNames.length > 0 ? `: ${lk.lifeGaugeCharNames.join(', ')}` : ''}).
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           {/* 4. Card Constraints */}
@@ -926,21 +1156,6 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
                   <option value="max">최대치 가정 (max)</option>
                 </select>
               </div>
-              <div className="field">
-                <span className="field-label">시간 제한 (초, 비우면 끝까지 증명)</span>
-                <input
-                  className="input tabular"
-                  type="number"
-                  min={0}
-                  step={1}
-                  placeholder="제한 없음"
-                  value={draft.timeLimitMs ? String(draft.timeLimitMs / 1000) : ''}
-                  onChange={(e) => {
-                    const sec = Number(e.target.value);
-                    update({ timeLimitMs: sec > 0 ? Math.round(sec * 1000) : null });
-                  }}
-                />
-              </div>
             </div>
 
             <details>
@@ -972,6 +1187,7 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
                 const def = createDefaultRuleSettings(mission);
                 setDraft(def);
                 setRawSkillRoles('');
+                setMaxLossText(def.sweepSectionMaxLossPercent > 0 ? String(def.sweepSectionMaxLossPercent) : '');
               }}
             >
               <RotateCcw size={13} /> 기본값
@@ -980,7 +1196,12 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
               type="button"
               className="btn btn--sm"
               onClick={() => {
-                onCopyToSameMission(draft);
+                const parsedMaxLoss = parseMaxLossText(maxLossText);
+                const clamped = clampRuleMissionSettings(catalog, mission, effectiveBandBoxMembers, {
+                  ...draft,
+                  sweepSectionMaxLossPercent: parsedMaxLoss,
+                });
+                onCopyToSameMission(clamped);
                 onClose();
               }}
               title="카드 고정/제외를 제외한 조건을 같은 미션 5개 밴드에 모두 복사"

@@ -21,7 +21,7 @@ import { BoxEditorView } from './components/BoxEditorView';
 import { DeckStrip } from './components/DeckStrip';
 import { RuleDetailModal } from './components/RuleDetailModal';
 import { RuleSettingsModal } from './components/RuleSettingsModal';
-import { arenaEnginePool } from './engine/enginePool';
+import { arenaEnginePool, getHardwareThreads, getRecommendedWorkers } from './engine/enginePool';
 import {
   buildTheoreticalBox,
   fetchCatalog,
@@ -42,6 +42,7 @@ import {
   missionKeyToCode,
   normalizeRuleSettings,
 } from './haneoka/defaults';
+import { clampRuleMissionSettings } from './haneoka/gekisoSweep';
 import { resolveJustWindow } from './haneoka/justSnaps';
 import { idbGet, idbSet } from './storage/db';
 import {
@@ -59,6 +60,7 @@ import type {
   BoxChangeEntry,
   ChangeReason,
   DeckSnapshot,
+  EngineHit,
   HaneokaCatalog,
   MissionKey,
   RuleId,
@@ -75,6 +77,7 @@ const LS_SETTINGS_PREFIX = 'ournotes-calc:rules:';
 const LS_SETTINGS_TIMES_PREFIX = 'ournotes-calc:rule-times:';
 const LS_GH_REPO = 'ournotes-calc:gh-repo';
 const LS_GH_TOKEN = 'ournotes-calc:gh-token';
+const LS_WORKERS = 'ournotes-calc:workers';
 
 const REASON_SHORT: Record<ChangeReason, string> = {
   settings: '조건 변경',
@@ -86,6 +89,12 @@ const REASON_SHORT: Record<ChangeReason, string> = {
 
 const fmtNum = (n: number | undefined) =>
   typeof n === 'number' && Number.isFinite(n) ? Math.round(n).toLocaleString('ko-KR') : '—';
+
+const fmtSectionMetric = (mission: MissionKey, n: number | undefined) => {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
+  if (mission === 'luck') return `${Math.round(n).toLocaleString('ko-KR')}pt`;
+  return n >= 1000 ? Math.round(n).toLocaleString('ko-KR') : n.toFixed(1);
+};
 
 function loadSavedRuleSettings(server: ServerId): Record<RuleId, RuleSettings> {
   const defaults = createAllDefaultRuleSettings();
@@ -193,9 +202,37 @@ export default function App() {
 
   const isGhConfigured = Boolean(normalizeRepoSlug(ghConfig.repo) && ghConfig.token.trim());
 
+  // Worker pool size setting: null = auto (CPU threads - 1)
+  const hwThreads = useMemo(() => getHardwareThreads(), []);
+  const recommendedWorkers = useMemo(() => getRecommendedWorkers(), []);
+  const [workerSetting, setWorkerSetting] = useState<number | null>(() => {
+    const raw = localStorage.getItem(LS_WORKERS);
+    if (!raw || raw === 'auto') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 1 ? Math.min(64, Math.floor(n)) : null;
+  });
+
+  useEffect(() => {
+    arenaEnginePool.setDesiredWorkers(workerSetting);
+    localStorage.setItem(LS_WORKERS, workerSetting === null ? 'auto' : String(workerSetting));
+  }, [workerSetting]);
+
+  const workerOptions = useMemo(() => {
+    const cap = Math.max(2, hwThreads);
+    const presets = [1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32, cap];
+    return [...new Set(presets.filter((n) => n >= 1 && n <= cap))].sort((a, b) => a - b);
+  }, [hwThreads]);
+
   // Batch run state
   const [batchRunning, setBatchRunning] = useState(false);
-  const [batchProgress, setBatchProgress] = useState({ done: 0, total: 0, startedAt: 0, elapsedMs: 0 });
+  const [batchProgress, setBatchProgress] = useState<{
+    stage1Done: number;
+    stage1Total: number;
+    stage2Done: number;
+    stage2Total: number;
+    startedAt: number;
+    elapsedMs: number;
+  }>({ stage1Done: 0, stage1Total: 0, stage2Done: 0, stage2Total: 0, startedAt: 0, elapsedMs: 0 });
   const batchAbortRef = useRef<AbortController | null>(null);
   const pendingChangesRef = useRef<BoxChangeEntry[]>([]);
   const pushTimerRef = useRef<number | null>(null);
@@ -292,10 +329,23 @@ export default function App() {
           const cleaned: Partial<Record<RuleId, RuleResult>> = {};
           for (const [k, v] of Object.entries(savedResults)) {
             if (!v) continue;
-            cleaned[k as RuleId] =
-              v.status === 'running' || v.status === 'queued'
-                ? { ...v, status: v.hits.length ? 'done' : 'idle', stageText: undefined }
-                : v;
+            cleaned[k as RuleId] = {
+              ...v,
+              status:
+                v.status === 'running' || v.status === 'queued'
+                  ? v.hits.length
+                    ? 'done'
+                    : 'idle'
+                  : v.status,
+              stageText: v.status === 'running' || v.status === 'queued' ? undefined : v.stageText,
+              sweepStatus:
+                v.sweepStatus === 'running'
+                  ? v.sweepEntries?.length
+                    ? 'done'
+                    : 'idle'
+                  : v.sweepStatus,
+              sweepStageText: v.sweepStatus === 'running' ? undefined : v.sweepStageText,
+            };
           }
           setResults(cleaned);
         }
@@ -672,19 +722,25 @@ export default function App() {
 
       setBatchRunning(true);
       const startedAt = performance.now();
-      setBatchProgress({ done: 0, total: targetIds.length, startedAt, elapsedMs: 0 });
+      const settingsSource = overrideSettingsMap ?? ruleSettings;
+      const expectedStage2Total = targetIds.filter((rid) => {
+        const cfg = settingsSource[rid];
+        return cfg.mode === 'score' && cfg.autoSweep;
+      }).length;
+      setBatchProgress({
+        stage1Done: 0,
+        stage1Total: targetIds.length,
+        stage2Done: 0,
+        stage2Total: expectedStage2Total,
+        startedAt,
+        elapsedMs: 0,
+      });
 
       const timer = window.setInterval(() => {
         setBatchProgress((p) => ({ ...p, elapsedMs: Math.round(performance.now() - p.startedAt) }));
       }, 150);
 
       try {
-        const mf = await arenaEnginePool.ensureReady(catalog, (msg) => setBootMsg(msg));
-        setManifest(mf);
-        setBootMsg('');
-
-        const settingsSource = overrideSettingsMap ?? ruleSettings;
-
         // Capture previous deck snapshots BEFORE overwriting with live previews
         const prevSnapshots = new Map<RuleId, DeckSnapshot | null>();
         const prevMusicTypes = new Map<RuleId, number>();
@@ -699,7 +755,7 @@ export default function App() {
           if (prev) prevMusicTypes.set(rid, prev.musicType);
         }
 
-        // Mark all target rules as queued
+        // Immediately mark target rules as queued and clear stale Stage-2 UI at t=0
         setResults((prev) => {
           const next = { ...prev };
           for (const rid of targetIds) {
@@ -711,7 +767,7 @@ export default function App() {
               mission: mKey,
               musicType: effectiveMusicType,
               inputHash: existing?.inputHash ?? '',
-              engineVersion: mf.modelVersion,
+              engineVersion: existing?.engineVersion ?? '',
               releaseId: catalog.identity.releaseId,
               status: 'queued',
               stageText: '대기 중…',
@@ -719,12 +775,23 @@ export default function App() {
               elapsedMs: 0,
               hits: existing?.hits ?? [],
               battleRows: existing?.battleRows,
+              baseSectionMetric: undefined,
+              baseSectionMetrics: undefined,
+              sweepStatus: 'idle',
+              sweepStageText: undefined,
+              sweepEntries: undefined,
+              sweepElapsedMs: undefined,
               computedAt: existing?.computedAt ?? 0,
               diff: existing?.diff ?? null,
             };
           }
           return next;
         });
+
+        arenaEnginePool.setDesiredWorkers(workerSetting);
+        const mf = await arenaEnginePool.ensureReady(catalog, (msg) => setBootMsg(msg));
+        setManifest(mf);
+        setBootMsg('');
 
         // Pre-warm charts for unique bands in parallel first (eliminates redundant downloads!)
         const uniqueBands = [
@@ -736,21 +803,25 @@ export default function App() {
           )
         );
 
-        let completedCount = 0;
+        let stage1DoneCount = 0;
+        let stage2DoneCount = 0;
 
-        // Launch all target rules concurrently (pool caps concurrency at hardware workers with band affinity!)
+        // CONTINUOUS PIPELINE: Each rule runs Stage 1 (priority=0) and IMMEDIATELY transitions into its own
+        // Stage 2 (count/luck-gp priority=10, sections LPT priority=20..95) without waiting for other rules!
         await Promise.all(
           targetIds.map(async (rid) => {
             if (abortCtrl.signal.aborted) return;
             const [bStr, mKey] = rid.split(':') as [string, MissionKey];
             const bandId = Number(bStr) as BandId;
             const cfg = settingsSource[rid];
+            const plannedStage2 = cfg.mode === 'score' && cfg.autoSweep;
 
             setResults((prev) => ({
               ...prev,
-              [rid]: { ...(prev[rid]!), status: 'running', stageText: '탐색 중…' },
+              [rid]: { ...(prev[rid]!), status: 'running', stageText: '1단계 탐색 중…' },
             }));
 
+            let baseHitForStage2: EngineHit | null = null;
             try {
               const effBox = cfg.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
               const bandMembers = effBox.members.filter(
@@ -815,6 +886,13 @@ export default function App() {
                   : 'settings');
               const diff = computeDeckDiff(prevSnap, nextSnap, reason);
 
+              const willRunStage2 = Boolean(plannedStage2 && out.hits[0]);
+              if (willRunStage2) {
+                baseHitForStage2 = out.hits[0];
+              } else if (plannedStage2) {
+                setBatchProgress((p) => ({ ...p, stage2Total: Math.max(0, p.stage2Total - 1) }));
+              }
+
               const finalResult: RuleResult = {
                 ruleId: rid,
                 bandId,
@@ -830,6 +908,11 @@ export default function App() {
                 hits: out.hits,
                 battleRows: out.battleRows,
                 appliedJustWindowMs: out.appliedJustWindowMs,
+                sweepStatus: willRunStage2 ? 'running' : 'idle',
+                sweepStageText: willRunStage2 ? '2단계 시작 중…' : undefined,
+                sweepEntries: undefined,
+                baseSectionMetric: undefined,
+                baseSectionMetrics: undefined,
                 computedAt: Date.now(),
                 diff,
               };
@@ -847,6 +930,9 @@ export default function App() {
                 return copy;
               });
             } catch (err) {
+              if (plannedStage2) {
+                setBatchProgress((p) => ({ ...p, stage2Total: Math.max(0, p.stage2Total - 1) }));
+              }
               if ((err as Error)?.name === 'AbortError') {
                 setResults((prev) =>
                   prev[rid]
@@ -861,16 +947,102 @@ export default function App() {
                   ...(prev[rid]!),
                   status: 'error',
                   stageText: undefined,
+                  sweepStatus: 'idle',
                   error: err instanceof Error ? err.message : String(err),
                 },
               }));
             } finally {
-              completedCount++;
+              stage1DoneCount++;
               setBatchProgress((p) => ({
                 ...p,
-                done: completedCount,
+                stage1Done: stage1DoneCount,
                 elapsedMs: Math.round(performance.now() - p.startedAt),
               }));
+            }
+
+            // Immediately run Stage 2 for this rule without waiting for other rules' Stage 1!
+            if (baseHitForStage2 && !abortCtrl.signal.aborted) {
+              try {
+                const sweepOut = await arenaEnginePool.solveRuleSweep(
+                  catalog,
+                  {
+                    ruleId: rid,
+                    bandId,
+                    mission: mKey,
+                    musicType: effectiveMusicType,
+                    regulationId: activeArena?.regulationIdsByBand[bandId] ?? null,
+                    server,
+                    settings: cfg,
+                    box,
+                  },
+                  baseHitForStage2,
+                  {
+                    onStage: (sweepStageText) => {
+                      setResults((prev) =>
+                        prev[rid] ? { ...prev, [rid]: { ...prev[rid]!, sweepStageText } } : prev
+                      );
+                    },
+                    onPartial: (partial) => {
+                      setResults((prev) => {
+                        const cur = prev[rid];
+                        if (!cur) return prev;
+                        return {
+                          ...prev,
+                          [rid]: {
+                            ...cur,
+                            baseSectionMetric: partial.baseSectionMetric,
+                            baseSectionMetrics: partial.baseSectionMetrics,
+                            sweepEntries: partial.sweepEntries,
+                          },
+                        };
+                      });
+                    },
+                  },
+                  abortCtrl.signal
+                );
+
+                setResults((prev) => {
+                  const cur = prev[rid];
+                  if (!cur) return prev;
+                  const next = {
+                    ...prev,
+                    [rid]: {
+                      ...cur,
+                      baseSectionMetric: sweepOut.baseSectionMetric,
+                      baseSectionMetrics: sweepOut.baseSectionMetrics,
+                      sweepStatus: 'done' as const,
+                      sweepStageText: undefined,
+                      sweepEntries: sweepOut.sweepEntries,
+                      sweepElapsedMs: sweepOut.sweepElapsedMs,
+                      computedAt: Date.now(),
+                    },
+                  };
+                  resultsRef.current = next;
+                  persistResults(server, next);
+                  return next;
+                });
+              } catch (err) {
+                if ((err as Error)?.name === 'AbortError') {
+                  setResults((prev) =>
+                    prev[rid]
+                      ? { ...prev, [rid]: { ...prev[rid]!, sweepStatus: 'idle', sweepStageText: undefined } }
+                      : prev
+                  );
+                  return;
+                }
+                setResults((prev) =>
+                  prev[rid]
+                    ? { ...prev, [rid]: { ...prev[rid]!, sweepStatus: 'error', sweepStageText: undefined } }
+                    : prev
+                );
+              } finally {
+                stage2DoneCount++;
+                setBatchProgress((p) => ({
+                  ...p,
+                  stage2Done: stage2DoneCount,
+                  elapsedMs: Math.round(performance.now() - p.startedAt),
+                }));
+              }
             }
           })
         );
@@ -883,7 +1055,7 @@ export default function App() {
         }
       }
     },
-    [catalog, box, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults, scheduleGhPush]
+    [catalog, box, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults, scheduleGhPush, workerSetting]
   );
 
   const handleStopBatch = () => {
@@ -920,7 +1092,7 @@ export default function App() {
       const rid = makeRuleId(bid, mission);
       const existing = updatedMap[rid];
       // Copy general/mission rules while preserving band-specific card constraints & custom rivals
-      updatedMap[rid] = {
+      const merged: RuleSettings = {
         ...sourceCfg,
         leader: existing.leader,
         requiredMembers: existing.requiredMembers,
@@ -929,6 +1101,15 @@ export default function App() {
         battleCustomOpponentIds: existing.battleCustomOpponentIds,
         chartWeights: existing.chartWeights,
       };
+      if (catalog && box) {
+        const targetBox = merged.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
+        const targetBandMembers = targetBox.members.filter(
+          (m) => catalog.members[String(m.cardId)]?.bandId === bid
+        );
+        updatedMap[rid] = clampRuleMissionSettings(catalog, mission, targetBandMembers, merged);
+      } else {
+        updatedMap[rid] = merged;
+      }
       updatedTimes[rid] = now;
       nextReasons[rid] = 'settings';
     }
@@ -1150,6 +1331,27 @@ export default function App() {
                   ))}
                 </select>
 
+                <select
+                  className="select"
+                  style={{ width: 'auto', padding: '5px 10px', fontSize: 12 }}
+                  disabled={batchRunning}
+                  value={workerSetting === null ? 'auto' : String(workerSetting)}
+                  onChange={(e) => {
+                    const val = e.target.value === 'auto' ? null : Number(e.target.value);
+                    setWorkerSetting(val);
+                  }}
+                  title={`병렬 Web Worker 수 (현재 브라우저 감지 CPU ${hwThreads}스레드 · 스레드 수를 초과하면 속도 이득 없이 메모리만 증가)`}
+                >
+                  <option value="auto">
+                    워커: 자동 ({recommendedWorkers}개 / CPU {hwThreads}T)
+                  </option>
+                  {workerOptions.map((n) => (
+                    <option key={n} value={String(n)}>
+                      워커: {n}개{n === hwThreads ? ' (최대)' : ''}
+                    </option>
+                  ))}
+                </select>
+
                 {!hasUserBox && (
                   <span className="badge badge--changed" style={{ cursor: 'pointer' }} onClick={() => setActiveTab('box')}>
                     <Info size={11} /> 토큰 미연동 (이론상 풀육성으로 표시 중 · 클릭해 연동)
@@ -1188,29 +1390,28 @@ export default function App() {
                 )}
               </div>
 
-              {batchRunning && (
-                <div className="progress-bar-wrap">
-                  <div className="progress-track">
-                    <div
-                      className="progress-fill"
-                      style={{
-                        width: `${
-                          batchProgress.total > 0
-                            ? Math.max(4, Math.round((batchProgress.done / batchProgress.total) * 100))
-                            : 0
-                        }%`,
-                      }}
-                    />
+              {batchRunning && (() => {
+                const totalUnits = batchProgress.stage1Total + batchProgress.stage2Total;
+                const doneUnits = batchProgress.stage1Done + batchProgress.stage2Done;
+                const pct = totalUnits > 0 ? Math.max(4, Math.round((doneUnits / totalUnits) * 100)) : 0;
+                return (
+                  <div className="progress-bar-wrap">
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                    <div className="progress-meta tabular">
+                      <span>
+                        1단계 {batchProgress.stage1Done}/{batchProgress.stage1Total}
+                        {batchProgress.stage2Total > 0
+                          ? ` · 2단계 ${batchProgress.stage2Done}/${batchProgress.stage2Total}`
+                          : ''}{' '}
+                        완료 (병렬 {arenaEnginePool.workerCount}워커 파이프라인 가동 중)
+                      </span>
+                      <span>경과 {(batchProgress.elapsedMs / 1000).toFixed(1)}s</span>
+                    </div>
                   </div>
-                  <div className="progress-meta tabular">
-                    <span>
-                      진행률: {batchProgress.done} / {batchProgress.total} 규칙 완료 (병렬{' '}
-                      {arenaEnginePool.workerCount}워커 가동 중)
-                    </span>
-                    <span>경과 {(batchProgress.elapsedMs / 1000).toFixed(1)}s</span>
-                  </div>
-                </div>
-              )}
+                );
+              })()}
             </section>
 
             {/* 5x3 Matrix Header (Desktop) */}
@@ -1262,6 +1463,13 @@ export default function App() {
                       const res = results[rid];
                       const isDirty = dirtyRuleIds.includes(rid);
                       const isRunning = res?.status === 'running' || res?.status === 'queued';
+                      const isSweeping = res?.sweepStatus === 'running';
+                      const paretoAlts = (res?.sweepEntries ?? []).filter(
+                        (e) => e.pareto && e.kind !== 'base'
+                      );
+                      const maxGekisoAlt = paretoAlts.length
+                        ? paretoAlts[paretoAlts.length - 1]
+                        : null;
                       const hasUnreadDiff = Boolean(res?.diff?.changed && !res.diff.acknowledged);
                       const topHit = res?.hits?.[0];
                       const isTodayRule =
@@ -1302,8 +1510,18 @@ export default function App() {
                       if (m.key === 'combo' && cfg.minComboBonus > 1) {
                         chips.push({ text: `COMBO ×${cfg.minComboBonus}`, accent: true });
                       }
-                      if (cfg.minMissionMembers.some((v) => v > 0)) {
-                        chips.push({ text: `스킬인원 ${cfg.minMissionMembers.join('/')}` });
+                      if (m.key === 'just' && cfg.minMissionMembers[2] > 0) {
+                        chips.push({ text: `JUST ≥ ${cfg.minMissionMembers[2]}명`, accent: true });
+                      } else if (m.key === 'combo' && cfg.minMissionMembers[0] > 0) {
+                        chips.push({ text: `COMBO ≥ ${cfg.minMissionMembers[0]}명`, accent: true });
+                      } else if (
+                        m.key === 'luck' &&
+                        (cfg.minLuckGaugeMembers > 0 || cfg.minLuckPtMembers > 0)
+                      ) {
+                        const parts: string[] = [];
+                        if (cfg.minLuckGaugeMembers > 0) parts.push(`게이지≥${cfg.minLuckGaugeMembers}`);
+                        if (cfg.minLuckPtMembers > 0) parts.push(`pt≥${cfg.minLuckPtMembers}`);
+                        chips.push({ text: `LUCK ${parts.join(' · ')}`, accent: true });
                       }
                       if (cfg.leader) chips.push({ text: '리더고정' });
                       if (cfg.scope === 'theoretical') chips.push({ text: '이론상' });
@@ -1407,6 +1625,11 @@ export default function App() {
 
                                 <div className="rule-card__submeta tabular">
                                   <span>종합력 {fmtNum(topHit.power)}</span>
+                                  {res.baseSectionMetric !== undefined && res.baseSectionMetric > 0 && (
+                                    <span style={{ color: m.color, fontWeight: 700 }}>
+                                      {m.label} {fmtSectionMetric(m.key, res.baseSectionMetric)}
+                                    </span>
+                                  )}
                                   {res.battleRows?.[0] && (
                                     <span>
                                       1위 {res.battleRows[0].first.toFixed(2)}/3 · 격차{' '}
@@ -1425,6 +1648,45 @@ export default function App() {
                                   diff={res.diff}
                                   highlightDiff
                                 />
+
+                                {/* Stage-2 Hybrid Pareto Summary Strip */}
+                                {isRunning ? null : isSweeping ? (
+                                  <div className="sweep-strip sweep-strip--running">
+                                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                                      <Loader2 size={11} className="spin" />
+                                      {res?.sweepStageText || '2단계 격주 확장 탐색 중…'}
+                                    </span>
+                                    {maxGekisoAlt && (
+                                      <span className="tabular sweep-strip__text">
+                                        중간 +{paretoAlts.length} · 최대 {m.label}{' '}
+                                        {fmtSectionMetric(m.key, maxGekisoAlt.sectionMetric)}{' '}
+                                        <strong style={{ color: '#4ade80' }}>
+                                          (+{maxGekisoAlt.sectionMetricGainPercent.toFixed(1)}%)
+                                        </strong>
+                                      </span>
+                                    )}
+                                  </div>
+                                ) : maxGekisoAlt ? (
+                                  <div className="sweep-strip">
+                                    <span className="badge badge--info">
+                                      격주 대안 +{paretoAlts.length}
+                                    </span>
+                                    <span className="tabular sweep-strip__text">
+                                      최대 {m.label} {fmtSectionMetric(m.key, maxGekisoAlt.sectionMetric)}{' '}
+                                      <strong style={{ color: '#4ade80' }}>
+                                        (+{maxGekisoAlt.sectionMetricGainPercent.toFixed(1)}%)
+                                      </strong>{' '}
+                                      · 총점{' '}
+                                      <span style={{ color: '#fda4af' }}>
+                                        -{maxGekisoAlt.scoreLossPercent.toFixed(1)}%
+                                      </span>
+                                    </span>
+                                  </div>
+                                ) : res?.sweepStatus === 'done' && res.sweepEntries?.length ? (
+                                  <div className="sweep-strip sweep-strip--muted">
+                                    <span>2단계 탐색 완료 · 기준 덱이 격주 최고 효율</span>
+                                  </div>
+                                ) : null}
                               </div>
 
                               {/* Changed Deck Quick Action Bar */}

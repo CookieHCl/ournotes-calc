@@ -25,6 +25,34 @@ export function missionKeyToCode(mission: MissionKey): MissionCode {
   return 3;
 }
 
+export const DEFAULT_SWEEP_MAX_LOSS_BY_MISSION: Record<MissionKey, number> = {
+  just: 25,
+  combo: 25,
+  luck: 25,
+};
+
+export function getDefaultSweepMaxLossPercent(mission: MissionKey): number {
+  return DEFAULT_SWEEP_MAX_LOSS_BY_MISSION[mission];
+}
+
+export function normalizeSweepMaxLossPercent(raw: unknown, fallback: number): number {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Math.round(Number(raw) * 10) / 10;
+  if (!Number.isFinite(n)) return fallback;
+  if (n <= 0) return 0;
+  return Math.max(0.5, Math.min(95, n));
+}
+
+function isLegacyDefaultLossArray(arr: number[]): boolean {
+  const s = arr.join(',');
+  return (
+    s === '3,10,20,35' ||
+    s === '5,10,15,20,25,30,35' ||
+    s === '5,10,15,20' ||
+    s === '5,10,15'
+  );
+}
+
 export function createDefaultRuleSettings(mission: MissionKey): RuleSettings {
   return {
     mode: 'score',
@@ -47,6 +75,8 @@ export function createDefaultRuleSettings(mission: MissionKey): RuleSettings {
     justContinuousSeconds: 0,
     minComboBonus: 1,
     minMissionMembers: [0, 0, 0],
+    minLuckGaugeMembers: 0,
+    minLuckPtMembers: 0,
     skillRoles: null,
     playMode: 'ap',
     greatPercent: 0,
@@ -66,6 +96,8 @@ export function createDefaultRuleSettings(mission: MissionKey): RuleSettings {
     timeLimitMs: null,
     k: 1,
     chartWeights: {},
+    autoSweep: true,
+    sweepSectionMaxLossPercent: getDefaultSweepMaxLossPercent(mission),
   };
 }
 
@@ -85,25 +117,61 @@ export function normalizeRuleSettings(
 ): RuleSettings {
   const base = createDefaultRuleSettings(mission);
   if (!raw || typeof raw !== 'object') return base;
+  const rawMinArr: [number, number, number] =
+    Array.isArray(raw.minMissionMembers) && raw.minMissionMembers.length === 3
+      ? [
+          Math.max(0, Math.min(5, Math.floor(Number(raw.minMissionMembers[0]) || 0))),
+          Math.max(0, Math.min(5, Math.floor(Number(raw.minMissionMembers[1]) || 0))),
+          Math.max(0, Math.min(5, Math.floor(Number(raw.minMissionMembers[2]) || 0))),
+        ]
+      : [0, 0, 0];
+
+  // Keep only the active mission's member count; migrate legacy LUCK count -> minLuckGaugeMembers
+  const normalizedMinMission: [number, number, number] =
+    mission === 'combo'
+      ? [rawMinArr[0], 0, 0]
+      : mission === 'just'
+      ? [0, 0, rawMinArr[2]]
+      : [0, 0, 0];
+
+  const minLuckGaugeMembers =
+    mission === 'luck'
+      ? Math.max(
+          0,
+          Math.min(
+            5,
+            Math.floor(
+              Number(
+                raw.minLuckGaugeMembers !== undefined ? raw.minLuckGaugeMembers : rawMinArr[1]
+              ) || 0
+            )
+          )
+        )
+      : 0;
+  const minLuckPtMembers =
+    mission === 'luck'
+      ? Math.max(0, Math.min(5, Math.floor(Number(raw.minLuckPtMembers) || 0)))
+      : 0;
+
   return {
     ...base,
     ...raw,
-    // Always fixed to Haneoka defaults (All Perfect + Auto sampling)
+    // Always fixed to Haneoka defaults (All Perfect + Auto sampling + No timeout)
     playMode: 'ap',
     greatPercent: 0,
     missEvery: 0,
     justPercent: 100,
     samplingMode: 'auto',
     seeds: 0,
+    timeLimitMs: null,
     ranks: Array.isArray(raw.ranks) && raw.ranks.length === 3 ? ([...raw.ranks] as [number, number, number]) : base.ranks,
     battleRanks:
       Array.isArray(raw.battleRanks) && raw.battleRanks.length === 3
         ? ([...raw.battleRanks] as [number, number, number])
         : base.battleRanks,
-    minMissionMembers:
-      Array.isArray(raw.minMissionMembers) && raw.minMissionMembers.length === 3
-        ? ([...raw.minMissionMembers] as [number, number, number])
-        : base.minMissionMembers,
+    minMissionMembers: normalizedMinMission,
+    minLuckGaugeMembers,
+    minLuckPtMembers,
     requiredMembers: Array.isArray(raw.requiredMembers) ? [...raw.requiredMembers] : [],
     excludedMembers: Array.isArray(raw.excludedMembers) ? [...raw.excludedMembers] : [],
     requiredSnaps: Array.isArray(raw.requiredSnaps) ? [...raw.requiredSnaps] : [],
@@ -111,6 +179,29 @@ export function normalizeRuleSettings(
     bindings: Array.isArray(raw.bindings) ? raw.bindings.map(([a, b]) => [a, b]) : [],
     battleCustomOpponentIds: Array.isArray(raw.battleCustomOpponentIds) ? [...raw.battleCustomOpponentIds] : [],
     chartWeights: raw.chartWeights && typeof raw.chartWeights === 'object' ? { ...raw.chartWeights } : {},
+    autoSweep: typeof raw.autoSweep === 'boolean' ? raw.autoSweep : base.autoSweep,
+    sweepSectionMaxLossPercent: (() => {
+      if (raw.sweepSectionMaxLossPercent !== undefined) {
+        return normalizeSweepMaxLossPercent(
+          raw.sweepSectionMaxLossPercent,
+          base.sweepSectionMaxLossPercent
+        );
+      }
+      if (Array.isArray(raw.sweepSectionLossPercents)) {
+        const cleaned = raw.sweepSectionLossPercents
+          .map((v) => Math.round(Number(v) * 10) / 10)
+          .filter((v) => Number.isFinite(v) && v > 0 && v <= 95)
+          .sort((a, b) => a - b);
+        if (cleaned.length === 0) return 0;
+        if (isLegacyDefaultLossArray(cleaned)) return base.sweepSectionMaxLossPercent;
+        return normalizeSweepMaxLossPercent(
+          cleaned[cleaned.length - 1],
+          base.sweepSectionMaxLossPercent
+        );
+      }
+      return base.sweepSectionMaxLossPercent;
+    })(),
+    sweepSectionLossPercents: undefined,
   };
 }
 

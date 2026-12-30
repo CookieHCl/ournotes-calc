@@ -82,12 +82,19 @@ export function compactResultsForCloud(
     out[k as RuleId] = {
       ...r,
       stageText: undefined,
+      sweepStageText: undefined,
       hits: r.hits.map((h) => ({
         ...h,
         score: h.score
           ? { mean: h.score.mean, min: h.score.min, max: h.score.max }
           : h.score,
       })),
+      sweepEntries: r.sweepEntries
+        ? r.sweepEntries.map((e) => ({
+            ...e,
+            slotPowers: undefined,
+          }))
+        : undefined,
     };
   }
   return out;
