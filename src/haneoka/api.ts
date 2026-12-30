@@ -19,6 +19,7 @@ export interface EngineManifest {
   wasmUrl: string;
   fallbackWasmUrl: string;
   modelVersion: string;
+  sdkEtag?: string;
   fetchedAt: number;
 }
 
@@ -43,36 +44,141 @@ export function pickLocalized(arr: string[] | undefined, fallback = ''): string 
   return arr[4] || arr[0] || arr[1] || fallback;
 }
 
-/**
- * Dynamically inspects https://haneoka.org/tools/team-builder.js (max-age=0, must-revalidate)
- * to always discover Haneoka's latest WASM binary hash and model version.
- */
-export async function discoverLatestEngine(signal?: AbortSignal): Promise<EngineManifest> {
+const VERSION_PROBE_TIMEOUT_MS = 3500;
+
+function createTimeoutController(
+  ms: number,
+  external?: AbortSignal
+): { signal: AbortSignal; cleanup: () => void } {
+  const ctrl = new AbortController();
+  const timer = globalThis.setTimeout(() => {
+    ctrl.abort(new DOMException('Request timed out', 'TimeoutError'));
+  }, ms);
+  const onExternalAbort = () => ctrl.abort(external?.reason);
+  if (external) {
+    if (external.aborted) {
+      ctrl.abort(external.reason);
+    } else {
+      external.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      globalThis.clearTimeout(timer);
+      external?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException('Aborted', 'AbortError');
+  }
+}
+
+async function probeEngineSdkEtag(
+  signal?: AbortSignal
+): Promise<{ ok: boolean; etag: string | null }> {
+  const probe = createTimeoutController(VERSION_PROBE_TIMEOUT_MS, signal);
   try {
     const res = await fetch(`${HANEOKA_ORIGIN}/tools/team-builder.js`, {
+      method: 'HEAD',
       credentials: 'omit',
-      cache: 'no-cache',
-      signal,
+      cache: 'no-store',
+      signal: probe.signal,
     });
-    if (!res.ok) throw new Error(`SDK manifest HTTP ${res.status}`);
-    const text = await res.text();
-    const wasmMatch = text.match(/["']\.\/assets\/((?:v-)?team-engine[\w.-]+\.wasm)["']/);
-    const versionMatch = text.match(/["'](native-[a-z0-9-]+-v\d+)["']/i);
-    if (!wasmMatch) throw new Error('WASM filename not found in Haneoka SDK');
-    const wasmFilename = wasmMatch[1];
-    const manifest: EngineManifest = {
-      wasmFilename,
-      wasmUrl: `${HANEOKA_ORIGIN}/tools/engine/${wasmFilename}`,
-      fallbackWasmUrl: `${HANEOKA_ORIGIN}/tools/assets/${wasmFilename}`,
-      modelVersion: versionMatch ? versionMatch[1] : wasmFilename,
-      fetchedAt: Date.now(),
-    };
-    await idbSet('kv', 'engine-manifest', manifest);
-    return manifest;
-  } catch (err) {
-    const cached = await idbGet<EngineManifest>('kv', 'engine-manifest');
-    if (cached) return cached;
-    throw err;
+    if (!res.ok) return { ok: false, etag: null };
+    return { ok: true, etag: res.headers.get('etag')?.trim() || null };
+  } catch {
+    return { ok: false, etag: null };
+  } finally {
+    probe.cleanup();
+  }
+}
+
+async function downloadAndCacheEngineManifest(
+  signal?: AbortSignal,
+  fallbackEtag?: string | null
+): Promise<EngineManifest> {
+  const res = await fetch(`${HANEOKA_ORIGIN}/tools/team-builder.js`, {
+    credentials: 'omit',
+    cache: 'no-cache',
+    signal,
+  });
+  if (!res.ok) throw new Error(`SDK manifest HTTP ${res.status}`);
+  const text = await res.text();
+  throwIfAborted(signal);
+  const wasmMatch = text.match(/["']\.\/assets\/((?:v-)?team-engine[\w.-]+\.wasm)["']/);
+  const versionMatch = text.match(/["'](native-[a-z0-9-]+-v\d+)["']/i);
+  if (!wasmMatch) throw new Error('WASM filename not found in Haneoka SDK');
+  const wasmFilename = wasmMatch[1];
+  const manifest: EngineManifest = {
+    wasmFilename,
+    wasmUrl: `${HANEOKA_ORIGIN}/tools/engine/${wasmFilename}`,
+    fallbackWasmUrl: `${HANEOKA_ORIGIN}/tools/assets/${wasmFilename}`,
+    modelVersion: versionMatch ? versionMatch[1] : wasmFilename,
+    sdkEtag: res.headers.get('etag')?.trim() || fallbackEtag || undefined,
+    fetchedAt: Date.now(),
+  };
+  await idbSet('kv', 'engine-manifest', manifest);
+  return manifest;
+}
+
+/**
+ * Version-Check-First discovery for https://haneoka.org/tools/team-builder.js:
+ * Reads IndexedDB cache + probes 0-byte HEAD(ETag) in parallel.
+ * Reuses cached manifest immediately when ETag matches; downloads & parses only on change.
+ */
+export async function discoverLatestEngine(
+  signal?: AbortSignal,
+  onStatus?: (msg: string) => void
+): Promise<EngineManifest> {
+  throwIfAborted(signal);
+  const headCtrl = new AbortController();
+  const onAbort = () => headCtrl.abort(signal?.reason);
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const headPromise = probeEngineSdkEtag(headCtrl.signal);
+
+  try {
+    const cached = await idbGet<EngineManifest>('kv', 'engine-manifest').catch(() => undefined);
+    throwIfAborted(signal);
+
+    if (!cached || !cached.wasmFilename || !cached.sdkEtag) {
+      headCtrl.abort();
+      onStatus?.('Haneoka 엔진 정보 확인 중…');
+      try {
+        return await downloadAndCacheEngineManifest(signal);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        if (cached?.wasmFilename) return cached;
+        throw err;
+      }
+    }
+
+    const remote = await headPromise;
+    throwIfAborted(signal);
+
+    if (remote.ok && remote.etag && remote.etag === cached.sdkEtag) {
+      return cached;
+    }
+
+    if (!remote.ok) {
+      return cached;
+    }
+
+    onStatus?.('새 Haneoka 엔진 정보 다운로드 중…');
+    try {
+      return await downloadAndCacheEngineManifest(signal, remote.etag);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return cached;
+    }
+  } finally {
+    headCtrl.abort();
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -91,24 +197,124 @@ export async function fetchWasmBytes(manifest: EngineManifest, signal?: AbortSig
   return buf;
 }
 
-export async function fetchCatalog(server: ServerId, signal?: AbortSignal): Promise<HaneokaCatalog> {
-  const cacheKey = `catalog-${server}`;
+async function probeCatalogVersion(
+  server: ServerId,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; releaseId: string | null; sourceId: string | null }> {
+  const probe = createTimeoutController(VERSION_PROBE_TIMEOUT_MS, signal);
   try {
     const res = await fetch(`${HANEOKA_ORIGIN}/api/v1/team-builder/${server}`, {
+      method: 'HEAD',
       credentials: 'omit',
+      cache: 'no-store',
       headers: {
         'X-Haneoka-Format': '8',
       },
-      signal,
+      signal: probe.signal,
     });
-    if (!res.ok) throw new Error(`Catalog HTTP ${res.status}`);
-    const data = (await res.json()) as HaneokaCatalog;
-    await idbSet('kv', cacheKey, data);
-    return data;
-  } catch (err) {
-    const cached = await idbGet<HaneokaCatalog>('kv', cacheKey);
-    if (cached) return cached;
-    throw err;
+    if (!res.ok) return { ok: false, releaseId: null, sourceId: null };
+    return {
+      ok: true,
+      releaseId: res.headers.get('x-haneoka-release-id')?.trim() || null,
+      sourceId: res.headers.get('x-haneoka-source-id')?.trim() || null,
+    };
+  } catch {
+    return { ok: false, releaseId: null, sourceId: null };
+  } finally {
+    probe.cleanup();
+  }
+}
+
+async function downloadAndCacheCatalog(
+  server: ServerId,
+  cacheKey: string,
+  signal?: AbortSignal
+): Promise<HaneokaCatalog> {
+  const res = await fetch(`${HANEOKA_ORIGIN}/api/v1/team-builder/${server}`, {
+    credentials: 'omit',
+    cache: 'no-store',
+    headers: {
+      'X-Haneoka-Format': '8',
+    },
+    signal,
+  });
+  if (!res.ok) throw new Error(`Catalog HTTP ${res.status}`);
+  const data = (await res.json()) as HaneokaCatalog;
+  throwIfAborted(signal);
+  await idbSet('kv', cacheKey, data);
+  return data;
+}
+
+/**
+ * Version-Check-First catalog loader:
+ * Reads IndexedDB cache + probes 0-byte HEAD(X-Haneoka-Format: 8) in parallel.
+ * - Unchanged (releaseId & sourceId match): returns cached catalog immediately.
+ * - Changed or missing cache: downloads fresh catalog before returning (zero stale flash).
+ * - Offline / probe timeout: falls back to cached catalog when available.
+ */
+export async function fetchCatalog(
+  server: ServerId,
+  signal?: AbortSignal,
+  onStatus?: (msg: string) => void
+): Promise<HaneokaCatalog> {
+  throwIfAborted(signal);
+  const cacheKey = `catalog-${server}`;
+  const headCtrl = new AbortController();
+  const onAbort = () => headCtrl.abort(signal?.reason);
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const headPromise = probeCatalogVersion(server, headCtrl.signal);
+
+  try {
+    const cached = await idbGet<HaneokaCatalog>('kv', cacheKey).catch(() => undefined);
+    throwIfAborted(signal);
+
+    const isValidCache = Boolean(
+      cached &&
+        cached.schema === 'haneoka-team-builder-data-v1' &&
+        cached.identity?.server === server &&
+        cached.identity?.releaseId &&
+        cached.identity?.sourceId
+    );
+
+    if (!isValidCache) {
+      headCtrl.abort();
+      onStatus?.('Haneoka 마스터 데이터 다운로드 중…');
+      try {
+        return await downloadAndCacheCatalog(server, cacheKey, signal);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        if (cached) return cached;
+        throw err;
+      }
+    }
+
+    const remote = await headPromise;
+    throwIfAborted(signal);
+
+    if (
+      remote.ok &&
+      remote.releaseId &&
+      remote.sourceId &&
+      remote.releaseId === cached!.identity.releaseId &&
+      remote.sourceId === cached!.identity.sourceId
+    ) {
+      return cached!;
+    }
+
+    if (!remote.ok) {
+      return cached!;
+    }
+
+    onStatus?.('새 Haneoka 마스터 데이터 다운로드 중…');
+    try {
+      return await downloadAndCacheCatalog(server, cacheKey, signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return cached!;
+    }
+  } finally {
+    headCtrl.abort();
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 

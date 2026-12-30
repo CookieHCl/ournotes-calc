@@ -126,6 +126,7 @@ export class ArenaEnginePool {
   private waitQueue: WaitEntry[] = [];
   private nextWaitSeq = 1;
   private initPromise: Promise<EngineManifest> | null = null;
+  private initManifestWasm = '';
   private desiredWorkers: number | null = null;
   public workerCount = 0;
 
@@ -143,20 +144,36 @@ export class ArenaEnginePool {
 
   async ensureReady(
     catalog: HaneokaCatalog,
-    onProgress?: (msg: string) => void
+    onProgress?: (msg: string) => void,
+    knownManifest?: EngineManifest | null
   ): Promise<EngineManifest> {
     const targetWorkers = this.getResolvedWorkerCount();
-    const key = `${catalog.identity.server}:${catalog.identity.releaseId}:w${targetWorkers}`;
-    if (this.manifest && this.workers.length === targetWorkers && this.catalogReleaseKey === key) {
+    const key = `${catalog.identity.server}:${catalog.identity.releaseId}:${catalog.identity.sourceId}:w${targetWorkers}`;
+    const wasmMatches = !knownManifest || this.manifest?.wasmFilename === knownManifest.wasmFilename;
+    if (
+      this.manifest &&
+      this.workers.length === targetWorkers &&
+      this.catalogReleaseKey === key &&
+      wasmMatches
+    ) {
       return this.manifest;
     }
-    if (this.initPromise && this.catalogReleaseKey === key) {
+    if (
+      this.initPromise &&
+      this.catalogReleaseKey === key &&
+      (!knownManifest || !this.initManifestWasm || this.initManifestWasm === knownManifest.wasmFilename)
+    ) {
       return this.initPromise;
     }
     this.catalogReleaseKey = key;
-    this.initPromise = this._init(catalog, targetWorkers, onProgress).catch((err) => {
-      this.initPromise = null;
-      this.catalogReleaseKey = '';
+    this.initManifestWasm = knownManifest?.wasmFilename ?? '';
+    const runKey = key;
+    this.initPromise = this._init(catalog, targetWorkers, onProgress, knownManifest).catch((err) => {
+      if (this.catalogReleaseKey === runKey) {
+        this.initPromise = null;
+        this.catalogReleaseKey = '';
+        this.initManifestWasm = '';
+      }
       throw err;
     });
     return this.initPromise;
@@ -165,10 +182,14 @@ export class ArenaEnginePool {
   private async _init(
     catalog: HaneokaCatalog,
     targetWorkers: number,
-    onProgress?: (msg: string) => void
+    onProgress?: (msg: string) => void,
+    knownManifest?: EngineManifest | null
   ): Promise<EngineManifest> {
-    onProgress?.('Haneoka 최신 엔진 확인 중…');
-    const manifest = await discoverLatestEngine();
+    let manifest = knownManifest ?? null;
+    if (!manifest) {
+      onProgress?.('Haneoka 최신 엔진 확인 중…');
+      manifest = await discoverLatestEngine();
+    }
 
     if (!this.wasmModule || this.manifest?.wasmFilename !== manifest.wasmFilename) {
       onProgress?.(`엔진 바이너리 로드 중 (${manifest.modelVersion})…`);

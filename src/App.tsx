@@ -24,6 +24,7 @@ import { RuleSettingsModal } from './components/RuleSettingsModal';
 import { arenaEnginePool, getHardwareThreads, getRecommendedWorkers } from './engine/enginePool';
 import {
   buildTheoreticalBox,
+  discoverLatestEngine,
   fetchCatalog,
   getBandExpertSongs,
   haneokaAssetUrl,
@@ -154,7 +155,7 @@ export default function App() {
   const [catalog, setCatalog] = useState<HaneokaCatalog | null>(null);
   const [catalogErr, setCatalogErr] = useState<string>('');
   const [manifest, setManifest] = useState<EngineManifest | null>(null);
-  const [bootMsg, setBootMsg] = useState('Haneoka 최신 마스터 데이터 로딩 중…');
+  const [bootMsg, setBootMsg] = useState('');
 
   // Attribute override: null = auto from current Arena regulation
   const [attrOverride, setAttrOverride] = useState<number | null>(null);
@@ -308,21 +309,51 @@ export default function App() {
     []
   );
 
-  // Initial load: Catalog + Cached Box + Cached 15 Results + Pre-init WASM engine
+  // Initial load: Version-Check-First Catalog & Engine Manifest + Cached Box/Results + Silent WASM warmup
   useEffect(() => {
     let cancelled = false;
+    const ac = new AbortController();
     setCatalogErr('');
-    setBootMsg('Haneoka 최신 마스터 데이터 로딩 중…');
+    setBootMsg('');
+
+    let hasDownloadMsg = false;
+    const slowCheckTimer = window.setTimeout(() => {
+      if (!cancelled && !hasDownloadMsg) {
+        setBootMsg('Haneoka 최신 버전 확인 중…');
+      }
+    }, 450);
+
+    const onCatalogStatus = (msg: string) => {
+      if (cancelled) return;
+      hasDownloadMsg = true;
+      window.clearTimeout(slowCheckTimer);
+      setBootMsg(msg);
+    };
+
+    const onEngineStatus = (msg: string) => {
+      if (cancelled || hasDownloadMsg) return;
+      hasDownloadMsg = true;
+      window.clearTimeout(slowCheckTimer);
+      setBootMsg(msg);
+    };
 
     (async () => {
       try {
-        const [cat, savedResults, savedBox] = await Promise.all([
-          fetchCatalog(server),
+        const [cat, mf, savedResults, savedBox] = await Promise.all([
+          fetchCatalog(server, ac.signal, onCatalogStatus),
+          discoverLatestEngine(ac.signal, onEngineStatus).catch((err) => {
+            if (ac.signal.aborted) throw err;
+            return null;
+          }),
           idbGet<Partial<Record<RuleId, RuleResult>>>('results', `arena-15:${server}`),
           idbGet<TeamDataSnapshot>('kv', `box:${server}`),
         ]);
+        window.clearTimeout(slowCheckTimer);
         if (cancelled) return;
+
+        if (mf) setManifest(mf);
         setCatalog(cat);
+        setBootMsg('');
 
         if (savedResults) {
           // Clear any stale 'running' state left over from reload
@@ -358,14 +389,20 @@ export default function App() {
           setHasUserBox(false);
         }
 
-        // Warm up WASM pool in background
-        const mf = await arenaEnginePool.ensureReady(cat, (m) => !cancelled && setBootMsg(m));
-        if (!cancelled) {
-          setManifest(mf);
-          setBootMsg('');
-        }
+        // Silent background WASM + worker pool warmup (no layout-shifting banner)
+        arenaEnginePool
+          .ensureReady(cat, undefined, mf)
+          .then((readyMf) => {
+            if (!cancelled) setManifest(readyMf);
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              console.warn('[enginePool] silent warmup failed:', err);
+            }
+          });
       } catch (err) {
-        if (!cancelled) {
+        window.clearTimeout(slowCheckTimer);
+        if (!cancelled && !ac.signal.aborted) {
           setCatalogErr(err instanceof Error ? err.message : String(err));
           setBootMsg('');
         }
@@ -374,6 +411,8 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      window.clearTimeout(slowCheckTimer);
+      ac.abort();
     };
   }, [server]);
 
@@ -789,9 +828,22 @@ export default function App() {
         });
 
         arenaEnginePool.setDesiredWorkers(workerSetting);
-        const mf = await arenaEnginePool.ensureReady(catalog, (msg) => setBootMsg(msg));
+        const mf = await arenaEnginePool.ensureReady(
+          catalog,
+          (msg) => {
+            setResults((prev) => {
+              const next = { ...prev };
+              for (const rid of targetIds) {
+                if (next[rid] && next[rid]!.status === 'queued') {
+                  next[rid] = { ...next[rid]!, stageText: msg };
+                }
+              }
+              return next;
+            });
+          },
+          manifest
+        );
         setManifest(mf);
-        setBootMsg('');
 
         // Pre-warm charts for unique bands in parallel first (eliminates redundant downloads!)
         const uniqueBands = [
@@ -1055,7 +1107,7 @@ export default function App() {
         }
       }
     },
-    [catalog, box, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults, scheduleGhPush, workerSetting]
+    [catalog, box, manifest, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults, scheduleGhPush, workerSetting]
   );
 
   const handleStopBatch = () => {
