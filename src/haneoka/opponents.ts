@@ -7,6 +7,7 @@ import type {
   PlayerBonuses,
   SavedTeam,
 } from '../types';
+import { getRarityRank } from '../types';
 
 export type BattleTier = 'starter' | 'advanced' | 'max';
 export const BATTLE_TIERS: BattleTier[] = ['starter', 'advanced', 'max'];
@@ -294,7 +295,9 @@ export function buildTierOpponents(
       // Leader: highest rarity / fixedPoints
       let ldrIdx = 0;
       for (let i = 1; i < team.length; i++) {
-        if (team[i].card.rarity > team[ldrIdx].card.rarity || (team[i].card.rarity === team[ldrIdx].card.rarity && team[i].fixedPoints > team[ldrIdx].fixedPoints)) {
+        const rankI = getRarityRank(team[i].card.rarity);
+        const rankLdr = getRarityRank(team[ldrIdx].card.rarity);
+        if (rankI > rankLdr || (rankI === rankLdr && team[i].fixedPoints > team[ldrIdx].fixedPoints)) {
           ldrIdx = i;
         }
       }

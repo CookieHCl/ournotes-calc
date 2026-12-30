@@ -11,7 +11,7 @@ import type {
   ServerId,
   TeamDataSnapshot,
 } from '../types';
-import { MISSION_ORDER } from '../types';
+import { MISSION_ORDER, getRarityRank } from '../types';
 
 interface RuleSettingsModalProps {
   catalog: HaneokaCatalog;
@@ -62,7 +62,7 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
           ...m,
           card: catalog.members[String(m.cardId)],
         }))
-        .sort((a, b) => (b.card?.rarity ?? 0) - (a.card?.rarity ?? 0) || a.cardId - b.cardId),
+        .sort((a, b) => getRarityRank(b.card?.rarity) - getRarityRank(a.card?.rarity) || a.cardId - b.cardId),
     [effectiveBox.members, catalog.members, bandId]
   );
 
@@ -73,7 +73,7 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
           ...s,
           card: catalog.snapshots[String(s.cardId)],
         }))
-        .sort((a, b) => (b.card?.rarity ?? 0) - (a.card?.rarity ?? 0) || a.cardId - b.cardId),
+        .sort((a, b) => getRarityRank(b.card?.rarity) - getRarityRank(a.card?.rarity) || a.cardId - b.cardId),
     [effectiveBox.snaps, catalog.snapshots]
   );
 

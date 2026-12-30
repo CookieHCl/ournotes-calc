@@ -5,6 +5,7 @@ import type {
   JustWindowMode,
   RuleSettings,
 } from '../types';
+import { getRarityRank } from '../types';
 import { pickLocalized } from './api';
 
 export interface JustSnapCandidate {
@@ -186,7 +187,7 @@ export function getJustWindowSnapCandidates(
     (a, b) =>
       b.bonusPercent - a.bonusPercent ||
       Number(b.isSteady) - Number(a.isSteady) ||
-      b.rarity - a.rarity ||
+      getRarityRank(b.rarity) - getRarityRank(a.rarity) ||
       a.cardId - b.cardId
   );
   return out;

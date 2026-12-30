@@ -20,6 +20,58 @@ export const MUSIC_TYPE_META: Record<number, { label: string; short: string; col
   5: { label: 'PURPLE (퍼플)', short: 'PURPLE', color: '#a855f7' },
 };
 
+// Matches Haneoka's canonical rarity order: R(2) < SR(3) < EX(10) < BD(20) < SSR(4)
+export const RARITY_META: Record<
+  number,
+  { label: string; rank: number; color: string; bg: string; border: string }
+> = {
+  4: {
+    label: 'SSR',
+    rank: 5,
+    color: '#fbbf24',
+    bg: 'rgba(251, 191, 36, 0.14)',
+    border: 'rgba(251, 191, 36, 0.42)',
+  },
+  20: {
+    label: 'BD',
+    rank: 4,
+    color: '#f472b6',
+    bg: 'rgba(244, 114, 182, 0.14)',
+    border: 'rgba(244, 114, 182, 0.42)',
+  },
+  10: {
+    label: 'EX',
+    rank: 3,
+    color: '#2dd4bf',
+    bg: 'rgba(45, 212, 191, 0.14)',
+    border: 'rgba(45, 212, 191, 0.42)',
+  },
+  3: {
+    label: 'SR',
+    rank: 2,
+    color: '#c084fc',
+    bg: 'rgba(192, 132, 252, 0.14)',
+    border: 'rgba(192, 132, 252, 0.42)',
+  },
+  2: {
+    label: 'R',
+    rank: 1,
+    color: '#cbd5e1',
+    bg: 'rgba(148, 163, 184, 0.14)',
+    border: 'rgba(148, 163, 184, 0.35)',
+  },
+};
+
+export function getRarityRank(rarity: number | null | undefined): number {
+  if (typeof rarity !== 'number') return 0;
+  return RARITY_META[rarity]?.rank ?? 0;
+}
+
+export function getRarityLabel(rarity: number | null | undefined): string {
+  if (typeof rarity !== 'number') return '—';
+  return RARITY_META[rarity]?.label ?? `★${rarity}`;
+}
+
 // ===== Haneoka Box / Team Data Types =====
 export interface BoxMember {
   key: string; // e.g. "m53"
