@@ -17,11 +17,17 @@ import {
   deckCanonicalId,
   finalizeParetoSweepEntries,
   getSingleMissionRankBonusRates,
+  sweepEntryId,
   type PreviousDeckCurrentEval,
   type RawSweepCandidate,
   type SweepBranchSpec,
 } from '../haneoka/gekisoSweep';
-import { resolveJustWindow } from '../haneoka/justSnaps';
+import {
+  getBaseJustMs,
+  getJustWindowSnapCandidates,
+  getSteadyJustSnapTiers,
+  resolveJustWindow,
+} from '../haneoka/justSnaps';
 import { applyMemberFullGrowth, buildProgressionLookup, getMemberGrowthStatus } from '../haneoka/progression';
 import {
   BATTLE_TIER_LABELS,
@@ -38,6 +44,7 @@ import type {
   GekisoRankCutoffs,
   GrowthImpactMetrics,
   HaneokaCatalog,
+  JustSnapTierInfo,
   MissionCode,
   MissionKey,
   ParetoFrontierPoint,
@@ -123,6 +130,7 @@ export interface SolveSweepOutput {
   baseSectionMetrics: [number, number, number];
   sweepEntries: SweepDeckEntry[];
   rankCutoffs?: GekisoRankCutoffs;
+  justSnapTiers?: JustSnapTierInfo[];
   sweepElapsedMs: number;
   previousDeckEval?: PreviousDeckCurrentEval | null;
 }
@@ -1273,6 +1281,7 @@ export class ArenaEnginePool {
         baseSectionMetrics: [number, number, number];
         sweepEntries: SweepDeckEntry[];
         rankCutoffs?: GekisoRankCutoffs;
+        justSnapTiers?: JustSnapTierInfo[];
       }) => void;
       previousSelectedDeck?: {
         id: string;
@@ -1312,34 +1321,69 @@ export class ArenaEnginePool {
           ];
     const secSongs = secCharts.map((c) => c.song);
 
-    const countTasks = buildHybridSweepTasks({
-      catalog,
-      bandId,
-      mission,
-      baseMembers: baseHit.members,
-      bandBoxMembers: bandMembers,
-      settings,
-    });
+    const justTiers: JustSnapTierInfo[] | undefined =
+      mission === 'just'
+        ? getSteadyJustSnapTiers(catalog, bandId, effectiveBox.snaps, settings)
+        : undefined;
+    const anchorJustTier = justTiers?.[0];
+    const isMultiJustLayers = Boolean(justTiers && justTiers.length > 1);
+
+    const excludedSnapSet = new Set(settings.excludedSnaps || []);
+    const usableSnaps = settings.noSnaps
+      ? []
+      : excludedSnapSet.size > 0
+      ? effectiveBox.snaps.filter((s) => !excludedSnapSet.has(s.key))
+      : effectiveBox.snaps;
+    const steadyJustPercentByKey = new Map(
+      mission === 'just'
+        ? getJustWindowSnapCandidates(catalog, bandId, usableSnaps, unknownPolicy)
+            .filter((s) => s.isSteady)
+            .map((s) => [s.key, s.bonusPercent] as const)
+        : []
+    );
+    const meetsJustTier = (snaps: (string | null)[], requiredPercent: number): boolean => {
+      if (requiredPercent <= 0) return true;
+      let sum = 0;
+      for (const sk of snaps) {
+        if (sk) sum += steadyJustPercentByKey.get(sk) ?? 0;
+      }
+      return sum + 1e-6 >= requiredPercent;
+    };
+
     const stage1LuckBranches =
       mission === 'luck' ? buildStage1LuckBranches(catalog, bandMembers, settings) : null;
     const maxLossPct = Math.max(0, Math.min(95, Number(settings.sweepSectionMaxLossPercent) || 0));
 
     let countDone = 0;
-    let candDone = false;
-    let secStatus = maxLossPct > 0 ? `구간최적 ≤${maxLossPct}% 대기` : '';
+    let countTotal = 0;
+    let candPending = 0;
+    const activeSecLabels = new Map<string, string>();
+    const layerRangeTag =
+      isMultiJustLayers && justTiers
+        ? ` (${justTiers[0].snapCount}~${justTiers[justTiers.length - 1].snapCount}장)`
+        : '';
 
     const updateStage = () => {
       const parts: string[] = [];
-      if (countTasks.length > 0) parts.push(`스윕 ${countDone}/${countTasks.length}`);
-      if (!candDone) parts.push('다목적 후보');
-      if (secStatus) parts.push(secStatus);
-      callbacks.onStage?.(parts.length ? `2단계: ${parts.join(' · ')}…` : '2단계 마무리 중…');
+      if (countTotal > 0) parts.push(`스윕 ${countDone}/${countTotal}`);
+      if (candPending > 0) parts.push('다목적 후보');
+      if (activeSecLabels.size > 0) {
+        const firstSec = [...activeSecLabels.values()][0];
+        parts.push(
+          activeSecLabels.size > 1 ? `${firstSec} 외 ${activeSecLabels.size - 1}` : firstSec
+        );
+      }
+      callbacks.onStage?.(
+        parts.length ? `2단계${layerRangeTag}: ${parts.join(' · ')}…` : `2단계${layerRangeTag} 마무리 중…`
+      );
     };
-    updateStage();
 
     interface CollectedDeck {
       label: string;
       kind: SweepDeckEntry['kind'];
+      justSnapCount?: number;
+      justWindowPercent?: number;
+      justWindowMs?: number;
       intentCount?: number;
       intentLuckGP?: { g: number; p: number };
       intentSectionCap?: number;
@@ -1352,10 +1396,20 @@ export class ArenaEnginePool {
       proven: boolean;
     }
 
+    const anchorBaseLabel =
+      anchorJustTier && anchorJustTier.snapCount > 0 ? `${anchorJustTier.snapCount}장 기준 1위` : '기준 1위';
+
     const collected: CollectedDeck[] = [
       {
-        label: '기준 1위',
+        label: anchorBaseLabel,
         kind: 'base',
+        ...(anchorJustTier
+          ? {
+              justSnapCount: anchorJustTier.snapCount,
+              justWindowPercent: anchorJustTier.percent,
+              justWindowMs: anchorJustTier.minimumMs,
+            }
+          : {}),
         members: [...baseHit.members],
         snaps: [...baseHit.snaps],
         power: baseHit.power,
@@ -1377,6 +1431,13 @@ export class ArenaEnginePool {
     }
 
     const baseId = deckCanonicalId(baseHit.members, baseHit.snaps);
+    const needZeroRefDeck = Boolean(
+      mission === 'just' && anchorJustTier && anchorJustTier.snapCount > 0
+    );
+    const baseJustMs = getBaseJustMs(catalog);
+    let zeroRefCanonId: string | undefined = undefined;
+    let zeroRefEntryId: string | undefined = undefined;
+    let zeroRefDone = !needZeroRefDeck;
     const evalMap = new Map<string, EvalSummary>();
     const evalPromises = new Map<string, Promise<EvalSummary | null>>();
 
@@ -1411,9 +1472,12 @@ export class ArenaEnginePool {
       baseSectionMetrics: [number, number, number];
       sweepEntries: SweepDeckEntry[];
       rankCutoffs: GekisoRankCutoffs;
+      justSnapTiers?: JustSnapTierInfo[];
     } | null => {
       const baseEval = evalMap.get(baseId);
       if (!baseEval) return null;
+      if (needZeroRefDeck && !zeroRefDone) return null;
+      const refEval = (zeroRefCanonId ? evalMap.get(zeroRefCanonId) : undefined) ?? baseEval;
       const rawCandidates: RawSweepCandidate[] = [];
       for (const c of collected) {
         const id = deckCanonicalId(c.members, c.snaps);
@@ -1423,6 +1487,11 @@ export class ArenaEnginePool {
         rawCandidates.push({
           label: c.label,
           kind: c.kind,
+          ...(c.justSnapCount !== undefined ? { justSnapCount: c.justSnapCount } : {}),
+          ...(c.justWindowPercent !== undefined
+            ? { justWindowPercent: c.justWindowPercent }
+            : {}),
+          ...(c.justWindowMs !== undefined ? { justWindowMs: c.justWindowMs } : {}),
           intentCount: c.intentCount,
           intentLuckGP: c.intentLuckGP,
           intentSectionCap: c.intentSectionCap,
@@ -1445,16 +1514,22 @@ export class ArenaEnginePool {
       return {
         baseSectionMetric: baseEval.sectionMetric,
         baseSectionMetrics: baseEval.sectionMetrics,
-        sweepEntries: finalizeParetoSweepEntries(baseId, rawCandidates),
-        rankCutoffs: computeBaseRankCutoffs(baseEval.rankScores),
+        sweepEntries: finalizeParetoSweepEntries(baseId, rawCandidates, {
+          anchorSnapCount: anchorJustTier?.snapCount,
+          refBaseId: zeroRefEntryId,
+        }),
+        rankCutoffs: computeBaseRankCutoffs(refEval.rankScores),
+        ...(justTiers ? { justSnapTiers: justTiers } : {}),
       };
     };
 
-    // Start evaluating the base deck immediately in parallel with sweep tracks
-    const baseEvalPromise = ensureEvaluated(collected[0]).then(() => {
-      if (signal?.aborted) return;
-      const snap = buildCurrentSnapshot();
-      if (snap) callbacks.onPartial?.(snap);
+    // Start evaluating the anchor base deck immediately in parallel with sweep tracks
+    const baseEvalPromise = ensureEvaluated(collected[0]).then((ev) => {
+      if (!signal?.aborted) {
+        const snap = buildCurrentSnapshot();
+        if (snap) callbacks.onPartial?.(snap);
+      }
+      return ev;
     });
 
     const recordAndStreamDeck = (deck: CollectedDeck) => {
@@ -1495,72 +1570,6 @@ export class ArenaEnginePool {
     const missions: [MissionCode, MissionCode, MissionCode] = [missionCode, missionCode, missionCode];
     const missionWeight = mission === 'luck' ? 40 : mission === 'combo' ? 20 : 0;
 
-    // ===== TRACK 1: Exact member-count / LUCK Plan-B (g, p) sweeps (priority=10) =====
-    const runCountTrack = Promise.all(
-      countTasks.map(async (task) => {
-        if (signal?.aborted) return;
-        try {
-          const branchResults = await Promise.all(
-            task.branches.map(async (br) => {
-              if (signal?.aborted) return null;
-              const brSettings: RuleSettings = {
-                ...settings,
-                mode: 'score',
-                requiredMembers: br.requiredMembers,
-                excludedMembers: br.excludedMembers,
-                minMissionMembers: br.minMissionMembers,
-                k: 1,
-              };
-              const { request } = this.buildEngineRequest(
-                catalog,
-                { ...input, settings: brSettings },
-                songs,
-                false
-              );
-              return runOneRequest(request, loadedCharts, 10);
-            })
-          );
-
-          let bestHit: EngineHit | null = null;
-          let bestScore = -Infinity;
-          let allProven = true;
-          for (const br of branchResults) {
-            if (!br) continue;
-            if (!br.proven) allProven = false;
-            if (br.hit && br.hit.members?.length === 5) {
-              const sc = br.hit.score?.mean ?? br.hit.key;
-              if (sc > bestScore) {
-                bestScore = sc;
-                bestHit = br.hit;
-              }
-            }
-          }
-          if (bestHit) {
-            recordAndStreamDeck({
-              label: task.label,
-              kind: task.kind,
-              intentCount: task.countTarget,
-              intentLuckGP: task.luckTarget
-                ? { g: task.luckTarget.g, p: task.luckTarget.p }
-                : undefined,
-              members: [...bestHit.members],
-              snaps: [...bestHit.snaps],
-              power: bestHit.power,
-              slotPowers: bestHit.slotPowers,
-              knownAllSongsScore: bestScore,
-              proven: allProven,
-            });
-          }
-        } catch (err) {
-          if ((err as Error)?.name === 'AbortError') throw err;
-        } finally {
-          countDone++;
-          updateStage();
-        }
-      })
-    );
-
-    // ===== TRACK 2: Official WASM `arenaCandidates` (15ms) + fast 1-chart Pareto screen (priority=8/9) =====
     const originLabel = (origin?: string): string => {
       switch (origin) {
         case 'mix':
@@ -1599,269 +1608,342 @@ export class ArenaEnginePool {
       }
     };
 
-    const runCandidatesTrack = (async () => {
-      if (signal?.aborted) return;
-      try {
-        const refObj = { members: baseHit.members, snaps: baseHit.snaps, leader: baseHit.members[0] };
-        const candRequests: Record<string, unknown>[] = [];
-        if (stage1LuckBranches === null) {
-          const { request } = this.buildEngineRequest(
-            catalog,
-            { ...input, settings: { ...settings, mode: 'score', k: 1 } },
-            repSongs,
-            false
-          );
-          candRequests.push(request);
-        } else {
-          // Only query branches compatible with baseHit so references match constraints cleanly
-          const compat = stage1LuckBranches
-            .filter(
-              (br) =>
-                br.requiredMembers.every((k) => baseHit.members.includes(k)) &&
-                br.excludedMembers.every((k) => !baseHit.members.includes(k))
-            )
-            .slice(0, 2);
-          for (const br of compat) {
-            const brSettings: RuleSettings = {
-              ...settings,
-              mode: 'score',
-              requiredMembers: br.requiredMembers,
-              excludedMembers: br.excludedMembers,
-              minMissionMembers: br.minMissionMembers,
-              k: 1,
-            };
-            const { request } = this.buildEngineRequest(
-              catalog,
-              { ...input, settings: brSettings },
-              repSongs,
-              false
-            );
-            candRequests.push(request);
+    const buildLayerSettings = (tier: JustSnapTierInfo | undefined): RuleSettings => {
+      if (!tier) return settings;
+      return {
+        ...settings,
+        justWindowMode: tier.snapCount > 0 && tier.percent > 0 ? 'steady' : 'off',
+        justWindowUnit: 'snaps',
+        justWindowSnapCount: tier.snapCount,
+      };
+    };
+
+    /**
+     * Runs all 3 Stage-2 tracks (Count/LUCK-GP, arenaCandidates, Adaptive Sections)
+     * for a single snap-count layer (or the single non-JUST layer).
+     */
+    const runTracksForLayer = async (params: {
+      tier?: JustSnapTierInfo;
+      layerBaseHit: EngineHit;
+      layerMaxLossRatio: number;
+      priorityOffset: number;
+    }) => {
+      const { tier, layerBaseHit, layerMaxLossRatio, priorityOffset } = params;
+      const layerSettings = buildLayerSettings(tier);
+      const layerBaseId = deckCanonicalId(layerBaseHit.members, layerBaseHit.snaps);
+      const layerKey = tier ? `s${tier.snapCount}` : 'single';
+      const layerPrefix = isMultiJustLayers && tier ? `${tier.snapCount}장 ` : '';
+      const layerMeta = tier
+        ? {
+            justSnapCount: tier.snapCount,
+            justWindowPercent: tier.percent,
+            justWindowMs: tier.minimumMs,
           }
-        }
+        : {};
 
-        const rawCandLists = await Promise.all(
-          candRequests.map(async (req) => {
-            if (signal?.aborted) return [];
-            const slot = await this.acquireSlot(bandId, signal, 8);
-            try {
-              const out = await this.callSlot(
-                slot,
-                { op: 'arenaCandidates', request: req, references: [refObj], charts: repCharts },
-                undefined,
-                signal
-              );
-              return (out.res as BattleCandidateTeam[]) || [];
-            } finally {
-              this.releaseSlot(slot, bandId);
-            }
-          })
-        );
-
-        const uniqCands = new Map<string, BattleCandidateTeam>();
-        for (const list of rawCandLists) {
-          for (const c of list) {
-            if (!c.members || c.members.length !== 5) continue;
-            const id = deckCanonicalId(c.members, c.snaps);
-            if (id === baseId || uniqCands.has(id)) continue;
-            uniqCands.set(id, c);
-          }
-        }
-
-        if (uniqCands.size === 0 || signal?.aborted) return;
-
-        // Ultra-fast 1-chart Pareto screen so only true Pareto survivors undergo full multi-song evaluateAll
-        const screenChart = repCharts[Math.floor(repCharts.length / 2)] ?? repCharts[0];
-        const screenRanks = settings.ranks;
-        const screened = await Promise.all(
-          [...uniqCands.entries()].map(async ([id, cand]) => {
-            if (signal?.aborted) return null;
-            const usedM = new Set(cand.members);
-            const usedS = new Set(cand.snaps.filter((s): s is string => s !== null));
-            const reqPayload = {
-              members: effectiveBox.members.filter((m) => usedM.has(m.key)),
-              snaps: effectiveBox.snaps.filter((s) => usedS.has(s.key)),
-              player: effectiveBox.player,
-              unknownPolicy,
-              songs: [screenChart.song],
-              team: { leader: cand.members[0], members: cand.members, snaps: cand.snaps },
-              play: { great: 0, good: 0, bad: 0, miss: 0 },
-              event: null,
-              challengeEventId: null,
-              sectionBreakdown: true,
-              gekiso: {
-                accuracy: { great: 0, just: 1 },
-                rank: screenRanks[0],
-                ranks: screenRanks,
-                seeds: mission === 'luck' ? 8 : 0,
-                arena: { bandId, mode: 'shared', server, regulationId, musicType, missions },
-              },
-            };
-            const slot = await this.acquireSlot(bandId, signal, 9);
-            try {
-              const out = await this.callSlot(
-                slot,
-                { op: 'evaluate', request: reqPayload, charts: [screenChart] },
-                undefined,
-                signal
-              );
-              const ev = (
-                out.res as { score?: { mean?: number }; sectionSummary?: { metrics?: number[] } }[]
-              )?.[0];
-              const m = ev?.sectionSummary?.metrics ?? [0, 0, 0];
-              const sec = (m[0] + m[1] + m[2]) / 3;
-              const sc = ev?.score?.mean ?? 0;
-              return { id, cand, sc, sec };
-            } catch (err) {
-              if ((err as Error)?.name === 'AbortError') throw err;
-              return null;
-            } finally {
-              this.releaseSlot(slot, bandId);
-            }
-          })
-        );
-
-        const valid = screened
-          .filter((x): x is { id: string; cand: BattleCandidateTeam; sc: number; sec: number } => x !== null)
-          .sort((a, b) => b.sc - a.sc || b.sec - a.sec);
-
-        // Keep Pareto frontier (with 1.5% tolerance on LUCK seeds=8 screening so jitter never drops a real winner)
-        const secTol = mission === 'luck' ? 0.985 : 1;
-        let bestSec = -Infinity;
-        let streamedCount = 0;
-        for (const item of valid) {
-          if (item.sec > bestSec * secTol + 0.05) {
-            if (item.sec > bestSec) bestSec = item.sec;
-            streamedCount++;
-            recordAndStreamDeck({
-              label: originLabel(item.cand.origin),
-              kind: 'candidates',
-              originRank: originRank(item.cand.origin),
-              members: [...item.cand.members],
-              snaps: [...item.cand.snaps],
-              power: item.cand.power ?? 0,
-              knownAllSongsScore: undefined,
-              proven: true,
-            });
-            if (streamedCount >= 12) break;
-          }
-        }
-      } catch (err) {
-        if ((err as Error)?.name === 'AbortError') throw err;
-      } finally {
-        candDone = true;
-        updateStage();
+      const layerCountTasks = buildHybridSweepTasks({
+        catalog,
+        bandId,
+        mission,
+        baseMembers: layerBaseHit.members,
+        bandBoxMembers: bandMembers,
+        settings: layerSettings,
+      });
+      countTotal += layerCountTasks.length;
+      candPending += 1;
+      if (layerMaxLossRatio >= 0.005) {
+        const capDisp = Math.round(layerMaxLossRatio * 1000) / 10;
+        activeSecLabels.set(layerKey, `${layerPrefix}구간최적 ≤${capDisp}%`);
       }
-    })();
+      updateStage();
 
-    // ===== TRACK 3: Adaptive top-down `sections` via `tighterLossProof` (ZERO redundant intervals!) =====
-    const runAdaptiveSectionsTrack = (async () => {
-      if (maxLossPct <= 0 || signal?.aborted) {
-        secStatus = '';
-        updateStage();
-        return;
-      }
-      if (stage1LuckBranches !== null && stage1LuckBranches.length === 0) {
-        secStatus = '';
-        updateStage();
-        return;
-      }
-
-      const MAX_ADAPTIVE_STEPS = 12;
-      const MIN_LOSS_STOP = 0.005; // 0.5%
-      const STEP_EPS = 0.002; // 0.2% strictly below proven actual base loss
-      let curMaxLoss = maxLossPct / 100;
-
-      for (let step = 0; step < MAX_ADAPTIVE_STEPS; step++) {
-        if (signal?.aborted || curMaxLoss < MIN_LOSS_STOP) break;
-
-        const capDisplay = Math.round(curMaxLoss * 1000) / 10;
-        secStatus = `구간최적 ≤${capDisplay}%`;
-        updateStage();
-
-        const secPriority = Math.max(20, 100 - missionWeight - Math.round(curMaxLoss * 100));
-        let winnerHit: EngineHit | null = null;
-        let winnerProven = true;
-
-        try {
-          if (stage1LuckBranches === null) {
-            const secSettings: RuleSettings = {
-              ...settings,
-              mode: 'sections',
-              prioritySection: 0,
-              maxBaseLossPercent: curMaxLoss * 100,
-              k: 1,
-              timeLimitMs: null,
-            };
-            const { request } = this.buildEngineRequest(
-              catalog,
-              { ...input, settings: secSettings },
-              secSongs,
-              false
-            );
-            if (mission === 'luck') {
-              (request.goal as Record<string, unknown>).seeds = 8;
-            }
-            const { hit, proven } = await runOneRequest(request, secCharts, secPriority);
-            if (hit && hit.members?.length === 5) {
-              winnerHit = hit;
-              winnerProven = proven;
-              recordAndStreamDeck({
-                label: `구간최적 (≤${capDisplay}%)`,
-                kind: 'sections',
-                intentSectionCap: capDisplay,
-                members: [...hit.members],
-                snaps: [...hit.snaps],
-                power: hit.power,
-                slotPowers: hit.slotPowers,
-                knownAllSongsScore: undefined,
-                proven,
-              });
-            }
-          } else {
-            const secBranchRes = await Promise.all(
-              stage1LuckBranches.map(async (br) => {
+      // ===== TRACK 1: Exact member-count / LUCK Plan-B (g, p) sweeps =====
+      const countTrack = Promise.all(
+        layerCountTasks.map(async (task) => {
+          if (signal?.aborted) return;
+          try {
+            const branchResults = await Promise.all(
+              task.branches.map(async (br) => {
                 if (signal?.aborted) return null;
-                const brSecSettings: RuleSettings = {
-                  ...settings,
-                  mode: 'sections',
-                  prioritySection: 0,
-                  maxBaseLossPercent: curMaxLoss * 100,
+                const brSettings: RuleSettings = {
+                  ...layerSettings,
+                  mode: 'score',
                   requiredMembers: br.requiredMembers,
                   excludedMembers: br.excludedMembers,
                   minMissionMembers: br.minMissionMembers,
                   k: 1,
-                  timeLimitMs: null,
                 };
                 const { request } = this.buildEngineRequest(
                   catalog,
-                  { ...input, settings: brSecSettings },
-                  secSongs,
+                  { ...input, settings: brSettings },
+                  songs,
                   false
                 );
-                (request.goal as Record<string, unknown>).seeds = 8;
-                return runOneRequest(request, secCharts, secPriority);
+                return runOneRequest(request, loadedCharts, 10 + priorityOffset);
               })
             );
-            const uniqueHits = new Map<string, { hit: EngineHit; proven: boolean }>();
-            for (const r of secBranchRes) {
-              if (!r?.hit || r.hit.members?.length !== 5) continue;
-              const id = deckCanonicalId(r.hit.members, r.hit.snaps);
-              const prev = uniqueHits.get(id);
-              if (!prev || (r.hit.key ?? 0) > (prev.hit.key ?? 0)) {
-                uniqueHits.set(id, { hit: r.hit, proven: r.proven });
+
+            let bestHit: EngineHit | null = null;
+            let bestScore = -Infinity;
+            let allProven = true;
+            for (const br of branchResults) {
+              if (!br) continue;
+              if (!br.proven) allProven = false;
+              if (br.hit && br.hit.members?.length === 5) {
+                const sc = br.hit.score?.mean ?? br.hit.key;
+                if (sc > bestScore) {
+                  bestScore = sc;
+                  bestHit = br.hit;
+                }
               }
             }
-            const topSecHits = [...uniqueHits.values()]
-              .sort((a, b) => (b.hit.key ?? 0) - (a.hit.key ?? 0))
+            if (bestHit) {
+              recordAndStreamDeck({
+                label: task.label,
+                kind: task.kind,
+                ...layerMeta,
+                intentCount: task.countTarget,
+                intentLuckGP: task.luckTarget
+                  ? { g: task.luckTarget.g, p: task.luckTarget.p }
+                  : undefined,
+                members: [...bestHit.members],
+                snaps: [...bestHit.snaps],
+                power: bestHit.power,
+                slotPowers: bestHit.slotPowers,
+                knownAllSongsScore: bestScore,
+                proven: allProven,
+              });
+            }
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError') throw err;
+          } finally {
+            countDone++;
+            updateStage();
+          }
+        })
+      );
+
+      // ===== TRACK 2: Official WASM `arenaCandidates` + fast 1-chart Pareto screen =====
+      const candTrack = (async () => {
+        if (signal?.aborted) return;
+        try {
+          const refObj = {
+            members: layerBaseHit.members,
+            snaps: layerBaseHit.snaps,
+            leader: layerBaseHit.members[0],
+          };
+          const candRequests: Record<string, unknown>[] = [];
+          if (stage1LuckBranches === null) {
+            const { request } = this.buildEngineRequest(
+              catalog,
+              { ...input, settings: { ...layerSettings, mode: 'score', k: 1 } },
+              repSongs,
+              false
+            );
+            candRequests.push(request);
+          } else {
+            const compat = stage1LuckBranches
+              .filter(
+                (br) =>
+                  br.requiredMembers.every((k) => layerBaseHit.members.includes(k)) &&
+                  br.excludedMembers.every((k) => !layerBaseHit.members.includes(k))
+              )
               .slice(0, 2);
-            if (topSecHits.length > 0) {
-              winnerHit = topSecHits[0].hit;
-              winnerProven = topSecHits.every((x) => x.proven);
-              for (const { hit, proven } of topSecHits) {
+            for (const br of compat) {
+              const brSettings: RuleSettings = {
+                ...layerSettings,
+                mode: 'score',
+                requiredMembers: br.requiredMembers,
+                excludedMembers: br.excludedMembers,
+                minMissionMembers: br.minMissionMembers,
+                k: 1,
+              };
+              const { request } = this.buildEngineRequest(
+                catalog,
+                { ...input, settings: brSettings },
+                repSongs,
+                false
+              );
+              candRequests.push(request);
+            }
+          }
+
+          const rawCandLists = await Promise.all(
+            candRequests.map(async (req) => {
+              if (signal?.aborted) return [];
+              const slot = await this.acquireSlot(bandId, signal, 8 + priorityOffset);
+              try {
+                const out = await this.callSlot(
+                  slot,
+                  { op: 'arenaCandidates', request: req, references: [refObj], charts: repCharts },
+                  undefined,
+                  signal
+                );
+                return (out.res as BattleCandidateTeam[]) || [];
+              } finally {
+                this.releaseSlot(slot, bandId);
+              }
+            })
+          );
+
+          const uniqCands = new Map<string, BattleCandidateTeam>();
+          for (const list of rawCandLists) {
+            for (const c of list) {
+              if (!c.members || c.members.length !== 5) continue;
+              if (tier && !meetsJustTier(c.snaps, tier.percent)) continue;
+              const id = deckCanonicalId(c.members, c.snaps);
+              if (id === layerBaseId || uniqCands.has(id)) continue;
+              uniqCands.set(id, c);
+            }
+          }
+
+          if (uniqCands.size === 0 || signal?.aborted) return;
+
+          const screenChart = repCharts[Math.floor(repCharts.length / 2)] ?? repCharts[0];
+          const screenRanks = layerSettings.ranks;
+          const screened = await Promise.all(
+            [...uniqCands.entries()].map(async ([id, cand]) => {
+              if (signal?.aborted) return null;
+              const usedM = new Set(cand.members);
+              const usedS = new Set(cand.snaps.filter((s): s is string => s !== null));
+              const reqPayload = {
+                members: effectiveBox.members.filter((m) => usedM.has(m.key)),
+                snaps: effectiveBox.snaps.filter((s) => usedS.has(s.key)),
+                player: effectiveBox.player,
+                unknownPolicy,
+                songs: [screenChart.song],
+                team: { leader: cand.members[0], members: cand.members, snaps: cand.snaps },
+                play: { great: 0, good: 0, bad: 0, miss: 0 },
+                event: null,
+                challengeEventId: null,
+                sectionBreakdown: true,
+                gekiso: {
+                  accuracy: { great: 0, just: 1 },
+                  rank: screenRanks[0],
+                  ranks: screenRanks,
+                  seeds: mission === 'luck' ? 8 : 0,
+                  arena: { bandId, mode: 'shared', server, regulationId, musicType, missions },
+                },
+              };
+              const slot = await this.acquireSlot(bandId, signal, 9 + priorityOffset);
+              try {
+                const out = await this.callSlot(
+                  slot,
+                  { op: 'evaluate', request: reqPayload, charts: [screenChart] },
+                  undefined,
+                  signal
+                );
+                const ev = (
+                  out.res as { score?: { mean?: number }; sectionSummary?: { metrics?: number[] } }[]
+                )?.[0];
+                const m = ev?.sectionSummary?.metrics ?? [0, 0, 0];
+                const sec = (m[0] + m[1] + m[2]) / 3;
+                const sc = ev?.score?.mean ?? 0;
+                return { id, cand, sc, sec };
+              } catch (err) {
+                if ((err as Error)?.name === 'AbortError') throw err;
+                return null;
+              } finally {
+                this.releaseSlot(slot, bandId);
+              }
+            })
+          );
+
+          const valid = screened
+            .filter(
+              (x): x is { id: string; cand: BattleCandidateTeam; sc: number; sec: number } =>
+                x !== null
+            )
+            .sort((a, b) => b.sc - a.sc || b.sec - a.sec);
+
+          const secTol = mission === 'luck' ? 0.985 : 1;
+          let bestSec = -Infinity;
+          let streamedCount = 0;
+          for (const item of valid) {
+            if (item.sec > bestSec * secTol + 0.05) {
+              if (item.sec > bestSec) bestSec = item.sec;
+              streamedCount++;
+              recordAndStreamDeck({
+                label: originLabel(item.cand.origin),
+                kind: 'candidates',
+                ...layerMeta,
+                originRank: originRank(item.cand.origin),
+                members: [...item.cand.members],
+                snaps: [...item.cand.snaps],
+                power: item.cand.power ?? 0,
+                knownAllSongsScore: undefined,
+                proven: true,
+              });
+              if (streamedCount >= 12) break;
+            }
+          }
+        } catch (err) {
+          if ((err as Error)?.name === 'AbortError') throw err;
+        } finally {
+          candPending = Math.max(0, candPending - 1);
+          updateStage();
+        }
+      })();
+
+      // ===== TRACK 3: Adaptive top-down `sections` via `tighterLossProof` =====
+      const sectionsTrack = (async () => {
+        if (layerMaxLossRatio < 0.005 || signal?.aborted) {
+          activeSecLabels.delete(layerKey);
+          updateStage();
+          return;
+        }
+        if (stage1LuckBranches !== null && stage1LuckBranches.length === 0) {
+          activeSecLabels.delete(layerKey);
+          updateStage();
+          return;
+        }
+
+        const MAX_ADAPTIVE_STEPS = 12;
+        const MIN_LOSS_STOP = 0.005; // 0.5%
+        const STEP_EPS = 0.002; // 0.2% strictly below proven actual base loss
+        let curMaxLoss = layerMaxLossRatio;
+
+        for (let step = 0; step < MAX_ADAPTIVE_STEPS; step++) {
+          if (signal?.aborted || curMaxLoss < MIN_LOSS_STOP) break;
+
+          const capDisplay = Math.round(curMaxLoss * 1000) / 10;
+          activeSecLabels.set(layerKey, `${layerPrefix}구간최적 ≤${capDisplay}%`);
+          updateStage();
+
+          const secPriority = Math.min(
+            185,
+            Math.max(20, 100 - missionWeight - Math.round(curMaxLoss * 100)) + priorityOffset
+          );
+          let winnerHit: EngineHit | null = null;
+          let winnerProven = true;
+
+          try {
+            if (stage1LuckBranches === null) {
+              const secSettings: RuleSettings = {
+                ...layerSettings,
+                mode: 'sections',
+                prioritySection: 0,
+                maxBaseLossPercent: curMaxLoss * 100,
+                k: 1,
+                timeLimitMs: null,
+              };
+              const { request } = this.buildEngineRequest(
+                catalog,
+                { ...input, settings: secSettings },
+                secSongs,
+                false
+              );
+              if (mission === 'luck') {
+                (request.goal as Record<string, unknown>).seeds = 8;
+              }
+              const { hit, proven } = await runOneRequest(request, secCharts, secPriority);
+              if (hit && hit.members?.length === 5) {
+                winnerHit = hit;
+                winnerProven = proven;
                 recordAndStreamDeck({
                   label: `구간최적 (≤${capDisplay}%)`,
                   kind: 'sections',
+                  ...layerMeta,
                   intentSectionCap: capDisplay,
                   members: [...hit.members],
                   snaps: [...hit.snaps],
@@ -1871,45 +1953,249 @@ export class ArenaEnginePool {
                   proven,
                 });
               }
+            } else {
+              const secBranchRes = await Promise.all(
+                stage1LuckBranches.map(async (br) => {
+                  if (signal?.aborted) return null;
+                  const brSecSettings: RuleSettings = {
+                    ...layerSettings,
+                    mode: 'sections',
+                    prioritySection: 0,
+                    maxBaseLossPercent: curMaxLoss * 100,
+                    requiredMembers: br.requiredMembers,
+                    excludedMembers: br.excludedMembers,
+                    minMissionMembers: br.minMissionMembers,
+                    k: 1,
+                    timeLimitMs: null,
+                  };
+                  const { request } = this.buildEngineRequest(
+                    catalog,
+                    { ...input, settings: brSecSettings },
+                    secSongs,
+                    false
+                  );
+                  (request.goal as Record<string, unknown>).seeds = 8;
+                  return runOneRequest(request, secCharts, secPriority);
+                })
+              );
+              const uniqueHits = new Map<string, { hit: EngineHit; proven: boolean }>();
+              for (const r of secBranchRes) {
+                if (!r?.hit || r.hit.members?.length !== 5) continue;
+                const id = deckCanonicalId(r.hit.members, r.hit.snaps);
+                const prev = uniqueHits.get(id);
+                if (!prev || (r.hit.key ?? 0) > (prev.hit.key ?? 0)) {
+                  uniqueHits.set(id, { hit: r.hit, proven: r.proven });
+                }
+              }
+              const topSecHits = [...uniqueHits.values()]
+                .sort((a, b) => (b.hit.key ?? 0) - (a.hit.key ?? 0))
+                .slice(0, 2);
+              if (topSecHits.length > 0) {
+                winnerHit = topSecHits[0].hit;
+                winnerProven = topSecHits.every((x) => x.proven);
+                for (const { hit, proven } of topSecHits) {
+                  recordAndStreamDeck({
+                    label: `구간최적 (≤${capDisplay}%)`,
+                    kind: 'sections',
+                    ...layerMeta,
+                    intentSectionCap: capDisplay,
+                    members: [...hit.members],
+                    snaps: [...hit.snaps],
+                    power: hit.power,
+                    slotPowers: hit.slotPowers,
+                    knownAllSongsScore: undefined,
+                    proven,
+                  });
+                }
+              }
             }
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError') throw err;
+            break;
           }
+
+          if (!winnerHit) break;
+          // Exact stop: if the optimum over [0, curMaxLoss] IS this layer's base deck, all narrower losses are proven!
+          if (deckCanonicalId(winnerHit.members, winnerHit.snaps) === layerBaseId) break;
+
+          // Apply Haneoka's `tighterLossProof`: jump strictly below the winner's actual base score loss!
+          const sp = winnerHit.sectionPerformance as
+            | { baseMean?: number; referenceBaseMean?: number }
+            | undefined;
+          let actualBaseLoss: number;
+          if (
+            winnerProven &&
+            sp &&
+            typeof sp.referenceBaseMean === 'number' &&
+            sp.referenceBaseMean > 0 &&
+            typeof sp.baseMean === 'number' &&
+            Number.isFinite(sp.baseMean)
+          ) {
+            actualBaseLoss = Math.max(0, 1 - sp.baseMean / sp.referenceBaseMean);
+          } else {
+            actualBaseLoss = Math.max(0, curMaxLoss - 0.05);
+          }
+
+          const nextMaxLoss = Math.min(curMaxLoss, actualBaseLoss) - STEP_EPS;
+          if (nextMaxLoss < MIN_LOSS_STOP) break;
+          curMaxLoss = nextMaxLoss;
+        }
+
+        activeSecLabels.delete(layerKey);
+        updateStage();
+      })();
+
+      await Promise.all([countTrack, candTrack, sectionsTrack]);
+    };
+
+    // For JUST rules with >= 1 steady JUST snap, solve the 0장 (JUST +0% · ±2ms) #1 reference deck
+    // first in parallel with baseEvalPromise so ALL rank cutoffs (3->2, 2->1, 3->1, 4->1) and
+    // score loss % are anchored to 0장 기준 1위 (without running a 0장 Pareto sweep).
+    const zeroRefPromise: Promise<EvalSummary | null> = (async () => {
+      if (!needZeroRefDeck || signal?.aborted) return null;
+      callbacks.onStage?.('2단계: 0장 기준 1위 탐색 중…');
+      const zeroTier: JustSnapTierInfo = { snapCount: 0, percent: 0, minimumMs: baseJustMs };
+      const zeroSettings = buildLayerSettings(zeroTier);
+      const { request: zeroReq } = this.buildEngineRequest(
+        catalog,
+        { ...input, settings: { ...zeroSettings, mode: 'score', k: 1 } },
+        songs,
+        false
+      );
+      try {
+        const { hit: zeroHit, proven: zeroProven } = await runOneRequest(zeroReq, loadedCharts, 2);
+        if (signal?.aborted) return null;
+        if (zeroHit && zeroHit.members?.length === 5) {
+          const zeroDeck: CollectedDeck = {
+            label: '0장 기준 1위',
+            kind: 'zero-base',
+            justSnapCount: 0,
+            justWindowPercent: 0,
+            justWindowMs: baseJustMs,
+            members: [...zeroHit.members],
+            snaps: [...zeroHit.snaps],
+            power: zeroHit.power,
+            slotPowers: zeroHit.slotPowers,
+            knownAllSongsScore: zeroHit.score?.mean ?? zeroHit.key,
+            proven: zeroProven,
+          };
+          collected.push(zeroDeck);
+          zeroRefCanonId = deckCanonicalId(zeroHit.members, zeroHit.snaps);
+          zeroRefEntryId = sweepEntryId(zeroRefCanonId, 0, anchorJustTier?.snapCount);
+          const ev = await ensureEvaluated(zeroDeck);
+          zeroRefDone = true;
+          if (!signal?.aborted) {
+            await baseEvalPromise;
+            const snap = buildCurrentSnapshot();
+            if (snap) callbacks.onPartial?.(snap);
+          }
+          return ev;
+        }
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
+      }
+      zeroRefDone = true;
+      return null;
+    })();
+
+    // Wait for anchor (1장) & 0장 reference evaluations so we know the exact 0장 4->1 floor before sizing sections caps & extra JUST layers!
+    const [anchorEval, zeroRefEval] = await Promise.all([baseEvalPromise, zeroRefPromise]);
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const cutoffEval = zeroRefEval ?? anchorEval;
+    const refFloor4 = cutoffEval?.rankScores?.[3] ?? 0;
+    const anchorBaseScore = anchorEval?.score ?? (baseHit.score?.mean ?? baseHit.key);
+    const anchorHeadroom =
+      refFloor4 > 0 && anchorBaseScore > 0
+        ? Math.max(0, 1 - refFloor4 / anchorBaseScore)
+        : 1;
+    const anchorMaxLossRatio =
+      maxLossPct > 0 ? Math.min(maxLossPct / 100, anchorHeadroom) : 0;
+
+    // Run anchor layer tracks immediately in parallel with extra JUST snap-count layers (2장..N장)
+    const anchorTracksPromise = runTracksForLayer({
+      tier: anchorJustTier,
+      layerBaseHit: baseHit,
+      layerMaxLossRatio: anchorMaxLossRatio,
+      priorityOffset: 0,
+    });
+
+    const extraLayersPromise = (async () => {
+      if (!justTiers || justTiers.length <= 1 || signal?.aborted) return;
+      const spawnedTracks: Promise<void>[] = [];
+
+      for (let i = 1; i < justTiers.length; i++) {
+        if (signal?.aborted) break;
+        const tier = justTiers[i];
+        const tierSettings = buildLayerSettings(tier);
+        const { request } = this.buildEngineRequest(
+          catalog,
+          { ...input, settings: { ...tierSettings, mode: 'score', k: 1 } },
+          songs,
+          false
+        );
+        const scorePriority = 12 + i * 6;
+        let tierBaseHit: EngineHit | null = null;
+        let tierBaseProven = true;
+        try {
+          const out = await runOneRequest(request, loadedCharts, scorePriority);
+          tierBaseHit = out.hit;
+          tierBaseProven = out.proven;
         } catch (err) {
           if ((err as Error)?.name === 'AbortError') throw err;
           break;
         }
 
-        if (!winnerHit) break;
-        // Exact stop: if the optimum over [0, curMaxLoss] IS the base deck, all narrower losses are proven!
-        if (deckCanonicalId(winnerHit.members, winnerHit.snaps) === baseId) break;
-
-        // Apply Haneoka's `tighterLossProof`: jump strictly below the winner's actual base score loss!
-        const sp = winnerHit.sectionPerformance as
-          | { baseMean?: number; referenceBaseMean?: number }
-          | undefined;
-        let actualBaseLoss: number;
-        if (
-          winnerProven &&
-          sp &&
-          typeof sp.referenceBaseMean === 'number' &&
-          sp.referenceBaseMean > 0 &&
-          typeof sp.baseMean === 'number' &&
-          Number.isFinite(sp.baseMean)
-        ) {
-          actualBaseLoss = Math.max(0, 1 - sp.baseMean / sp.referenceBaseMean);
-        } else {
-          actualBaseLoss = Math.max(0, curMaxLoss - 0.05);
+        if (!tierBaseHit || tierBaseHit.members?.length !== 5) {
+          // If n장 is infeasible, (n+1)장 is also infeasible -> stop cleanly
+          break;
         }
 
-        const nextMaxLoss = Math.min(curMaxLoss, actualBaseLoss) - STEP_EPS;
-        if (nextMaxLoss < MIN_LOSS_STOP) break;
-        curMaxLoss = nextMaxLoss;
+        const tierBaseScore = tierBaseHit.score?.mean ?? tierBaseHit.key;
+        const tierBaseDeck: CollectedDeck = {
+          label: `${tier.snapCount}장 기준 1위`,
+          kind: 'snap-base',
+          justSnapCount: tier.snapCount,
+          justWindowPercent: tier.percent,
+          justWindowMs: tier.minimumMs,
+          members: [...tierBaseHit.members],
+          snaps: [...tierBaseHit.snaps],
+          power: tierBaseHit.power,
+          slotPowers: tierBaseHit.slotPowers,
+          knownAllSongsScore: tierBaseScore,
+          proven: tierBaseProven,
+        };
+        recordAndStreamDeck(tierBaseDeck);
+        const tierEval = await ensureEvaluated(tierBaseDeck);
+        if (signal?.aborted) break;
+
+        const actualTierScore = tierEval?.score ?? tierBaseScore;
+        // Cut at 0장 4->1: if n장 기준 1위 itself cannot beat 0장 even jumping 4->1,
+        // keep n장 기준 1위 in excluded ('unreachable') and stop sweeping n장 and higher!
+        if (refFloor4 > 0 && actualTierScore <= refFloor4) {
+          break;
+        }
+
+        const remainingHeadroom =
+          refFloor4 > 0 && actualTierScore > 0
+            ? Math.max(0, 1 - refFloor4 / actualTierScore)
+            : 1;
+        const layerMaxLossRatio =
+          maxLossPct > 0 ? Math.min(maxLossPct / 100, remainingHeadroom) : 0;
+
+        spawnedTracks.push(
+          runTracksForLayer({
+            tier,
+            layerBaseHit: tierBaseHit,
+            layerMaxLossRatio,
+            priorityOffset: i * 18,
+          })
+        );
       }
 
-      secStatus = '';
-      updateStage();
+      await Promise.all(spawnedTracks);
     })();
 
-    await Promise.all([runCountTrack, runCandidatesTrack, runAdaptiveSectionsTrack]);
+    await Promise.all([anchorTracksPromise, extraLayersPromise]);
 
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
@@ -1925,7 +2211,8 @@ export class ArenaEnginePool {
     let previousDeckEval: PreviousDeckCurrentEval | null = null;
     const prevSel = callbacks.previousSelectedDeck;
     if (prevSel && prevSel.members.length === 5 && !signal?.aborted) {
-      const existingEval = evalMap.get(prevSel.id);
+      const prevCanonId = deckCanonicalId(prevSel.members, prevSel.snaps);
+      const existingEval = evalMap.get(prevCanonId);
       if (existingEval) {
         previousDeckEval = {
           score: existingEval.score,
@@ -1973,6 +2260,7 @@ export class ArenaEnginePool {
       baseSectionMetrics: finalSnap?.baseSectionMetrics ?? [0, 0, 0],
       sweepEntries: finalSnap?.sweepEntries ?? [],
       rankCutoffs: finalSnap?.rankCutoffs,
+      justSnapTiers: justTiers,
       sweepElapsedMs: Math.round(performance.now() - t0),
       previousDeckEval,
     };
@@ -2125,15 +2413,46 @@ export class ArenaEnginePool {
     currentParetoEntries: SweepDeckEntry[],
     callbacks: { onStage?: (text: string) => void } = {},
     signal?: AbortSignal,
-    priorityBase = 200
+    priorityBase = 200,
+    options?: {
+      targetJustSnapCount?: number;
+      anchorBaseRef?: { score: number; floor4: number };
+    }
   ): Promise<RuleGrowthAnalysis> {
     const t0 = performance.now();
     await this.ensureReady(catalog);
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-    const { bandId, mission, musicType, regulationId, server, settings } = input;
-    if (settings.scope === 'theoretical' || currentParetoEntries.length === 0) {
+    const { bandId, mission, musicType, regulationId, server } = input;
+    const justTiers =
+      mission === 'just'
+        ? getSteadyJustSnapTiers(catalog, bandId, input.box.snaps, input.settings)
+        : undefined;
+    const targetJustSnapCount =
+      mission === 'just'
+        ? options?.targetJustSnapCount ??
+          currentParetoEntries[0]?.justSnapCount ??
+          justTiers?.[0]?.snapCount
+        : undefined;
+    const settings: RuleSettings =
+      mission === 'just' && targetJustSnapCount !== undefined
+        ? {
+            ...input.settings,
+            justWindowMode: targetJustSnapCount > 0 ? 'steady' : 'off',
+            justWindowUnit: 'snaps',
+            justWindowSnapCount: targetJustSnapCount,
+          }
+        : input.settings;
+    const scopedCurrentPareto =
+      mission === 'just' &&
+      targetJustSnapCount !== undefined &&
+      currentParetoEntries.some((e) => e.justSnapCount !== undefined)
+        ? currentParetoEntries.filter((e) => e.justSnapCount === targetJustSnapCount)
+        : currentParetoEntries;
+
+    if (settings.scope === 'theoretical' || scopedCurrentPareto.length === 0) {
       return {
+        ...(targetJustSnapCount !== undefined ? { justSnapCount: targetJustSnapCount } : {}),
         perParetoDeck: {},
         virtualCeiling: [],
         potentialMembers: [],
@@ -2155,6 +2474,7 @@ export class ArenaEnginePool {
 
     if (allBandUnmaxedSet.size === 0) {
       return {
+        ...(targetJustSnapCount !== undefined ? { justSnapCount: targetJustSnapCount } : {}),
         perParetoDeck: {},
         virtualCeiling: [],
         potentialMembers: [],
@@ -2193,10 +2513,11 @@ export class ArenaEnginePool {
 
     // Ensure every current Pareto deck has a valid baseline (score, sectionMetric)
     const paretoDecks = await Promise.all(
-      currentParetoEntries.map(async (e) => {
+      scopedCurrentPareto.map(async (e) => {
         if (e.sectionMetric > 0 && e.score > 0) {
           return {
             id: e.id,
+            canonId: deckCanonicalId(e.members, e.snaps),
             label: e.label,
             kind: e.kind,
             members: e.members,
@@ -2220,6 +2541,7 @@ export class ArenaEnginePool {
         );
         return {
           id: e.id,
+          canonId: deckCanonicalId(e.members, e.snaps),
           label: e.label,
           kind: e.kind,
           members: e.members,
@@ -2233,9 +2555,11 @@ export class ArenaEnginePool {
 
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
-    const baseDeck = paretoDecks.find((d) => d.kind === 'base') ?? paretoDecks[0];
-    const currentBaseScore = baseDeck.score;
-    const currentBaseFloor4 = baseDeck.rankScores?.[3] ?? 0;
+    const baseDeck =
+      paretoDecks.find((d) => d.kind === 'base' || d.kind === 'zero-base' || d.kind === 'snap-base') ??
+      paretoDecks[0];
+    const currentBaseScore = options?.anchorBaseRef?.score || baseDeck.score;
+    const currentBaseFloor4 = options?.anchorBaseRef?.floor4 ?? baseDeck.rankScores?.[3] ?? 0;
     const calcLossPct = (sc: number) =>
       currentBaseScore > 0
         ? Math.round(((currentBaseScore - sc) / currentBaseScore) * 10000) / 100
@@ -2471,10 +2795,28 @@ export class ArenaEnginePool {
             })
           );
 
+          const vTargetJustPercent =
+            mission === 'just' && targetJustSnapCount
+              ? justTiers?.find((t) => t.snapCount === targetJustSnapCount)?.percent ?? 0
+              : 0;
+          const vSteadyJustByKey = new Map(
+            vTargetJustPercent > 0
+              ? getJustWindowSnapCandidates(catalog, bandId, virtualBox.snaps, unknownPolicy)
+                  .filter((s) => s.isSteady)
+                  .map((s) => [s.key, s.bonusPercent] as const)
+              : []
+          );
           const uniq = new Map<string, BattleCandidateTeam>();
           for (const list of rawLists) {
             for (const c of list) {
               if (!c.members || c.members.length !== 5) continue;
+              if (vTargetJustPercent > 0) {
+                let sumPct = 0;
+                for (const sk of c.snaps) {
+                  if (sk) sumPct += vSteadyJustByKey.get(sk) ?? 0;
+                }
+                if (sumPct + 1e-6 < vTargetJustPercent) continue;
+              }
               const id = deckCanonicalId(c.members, c.snaps);
               if (id === vBaseId || uniq.has(id)) continue;
               uniq.set(id, c);
@@ -2734,6 +3076,7 @@ export class ArenaEnginePool {
     if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
 
     const virtualCeiling: ParetoFrontierPoint[] = virtualParetoEntries
+      .filter((e) => e.kind === 'base' || currentBaseFloor4 <= 0 || e.score > currentBaseFloor4)
       .map((e) => ({
         score: e.score,
         sectionMetric: e.sectionMetric,
@@ -2764,6 +3107,7 @@ export class ArenaEnginePool {
 
     if (candidateKeys.length === 0) {
       return {
+        ...(targetJustSnapCount !== undefined ? { justSnapCount: targetJustSnapCount } : {}),
         perParetoDeck: {},
         virtualCeiling,
         potentialMembers: [],
@@ -2820,7 +3164,7 @@ export class ArenaEnginePool {
         const base = { score: d.score, sectionMetric: d.sectionMetric };
         if (unmaxedInD.length === 0) {
           return [
-            d.id,
+            d.canonId,
             {
               baselineScore: d.score,
               baselineSectionMetric: d.sectionMetric,
@@ -2854,7 +3198,7 @@ export class ArenaEnginePool {
         const byMember: Record<string, GrowthImpactMetrics> = {};
         for (const [mk, m] of perMemberOuts) byMember[mk] = m;
         return [
-          d.id,
+          d.canonId,
           {
             baselineScore: d.score,
             baselineSectionMetric: d.sectionMetric,
@@ -3281,6 +3625,7 @@ export class ArenaEnginePool {
       );
 
     return {
+      ...(targetJustSnapCount !== undefined ? { justSnapCount: targetJustSnapCount } : {}),
       perParetoDeck,
       virtualCeiling,
       potentialMembers,

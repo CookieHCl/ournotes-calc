@@ -1,19 +1,25 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Crown, Info, Layers, Loader2, Pin, RotateCcw, TrendingUp, X } from 'lucide-react';
 import { haneokaAssetUrl, pickLocalized } from '../haneoka/api';
 import { computeDeckDiff } from '../haneoka/defaults';
 import {
   RANK_TIER_META,
+  deckCanonicalId,
   formatSelectionIntent,
   resolveRuleRankCutoffs,
 } from '../haneoka/gekisoSweep';
-import { getBaseJustMs } from '../haneoka/justSnaps';
+import {
+  formatJustTierWindow,
+  getBaseJustMs,
+  getSteadyJustSnapTiers,
+} from '../haneoka/justSnaps';
 import { buildProgressionLookup, getMemberGrowthStatus } from '../haneoka/progression';
 import type {
   BandId,
   ChangeReason,
   DeckSnapshot,
   HaneokaCatalog,
+  JustSnapTierInfo,
   MissionKey,
   RuleResult,
   RuleSettings,
@@ -24,7 +30,7 @@ import type {
 import { MISSION_ORDER } from '../types';
 import { DeckStrip, DISPLAY_SLOT_ORDER } from './DeckStrip';
 import { MemberGrowthPanel } from './MemberGrowthPanel';
-import { ParetoChart } from './ParetoChart';
+import { ParetoChart, getJustLayerColor } from './ParetoChart';
 
 const SEAT_LABELS: Record<number, string> = {
   1: '좌 1',
@@ -51,7 +57,7 @@ interface RuleDetailModalProps {
     bandId: BandId,
     vals: { awake: number; level: number; liveSkillLevel: number; gekisoSkillLevel: number }
   ) => void;
-  onRunStage3: () => void;
+  onRunStage3: (targetJustSnapCount?: number) => void;
   onOpenSettings: () => void;
   onRecalculate: () => void;
 }
@@ -108,17 +114,124 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
   const baseJustMs = getBaseJustMs(catalog);
   const diff = result.diff;
   const sweepEntries = result.sweepEntries ?? [];
-  const paretoEntries = sweepEntries.filter((e) => e.pareto);
-  const excludedEntries = sweepEntries.filter((e) => !e.pareto);
-  const unreachableCount = excludedEntries.filter((e) => e.nonParetoReason === 'unreachable').length;
-  const dominatedCount = excludedEntries.length - unreachableCount;
+  const zeroBaseEntry = sweepEntries.find((e) => e.kind === 'zero-base') ?? null;
+  const layerSweepEntries = useMemo(
+    () => sweepEntries.filter((e) => e.kind !== 'zero-base'),
+    [sweepEntries]
+  );
+  const paretoEntries = layerSweepEntries.filter((e) => e.pareto);
+  const excludedEntries = layerSweepEntries.filter((e) => !e.pareto);
   const rankCutoffs = useMemo(() => resolveRuleRankCutoffs(result), [result]);
   const baseEntry = paretoEntries.find((e) => e.kind === 'base') ?? paretoEntries[0];
+  const refBaseEntry = zeroBaseEntry ?? baseEntry;
   const activeSel = result.selectedDeck ?? null;
   const activeSweepEntry = activeSel
     ? sweepEntries.find((e) => e.id === activeSel.deckId) ?? null
     : baseEntry ?? null;
   const adoptedId = activeSel ? activeSel.deckId : baseEntry?.id ?? null;
+
+  const justSnapTiers: JustSnapTierInfo[] = useMemo(() => {
+    if (result.mission !== 'just') return [];
+    if (result.justSnapTiers?.length) return result.justSnapTiers;
+    const byCount = new Map<number, JustSnapTierInfo>();
+    for (const e of layerSweepEntries) {
+      if (e.justSnapCount === undefined || byCount.has(e.justSnapCount)) continue;
+      byCount.set(e.justSnapCount, {
+        snapCount: e.justSnapCount,
+        percent: e.justWindowPercent ?? 0,
+        minimumMs: e.justWindowMs ?? baseJustMs,
+      });
+    }
+    if (byCount.size > 0) {
+      return [...byCount.values()].sort((a, b) => a.snapCount - b.snapCount);
+    }
+    return getSteadyJustSnapTiers(catalog, result.bandId, box.snaps, settings);
+  }, [result.mission, result.justSnapTiers, result.bandId, layerSweepEntries, baseJustMs, catalog, box.snaps, settings]);
+
+  const anchorSnapCount = result.mission === 'just' ? justSnapTiers[0]?.snapCount : undefined;
+  const hasLayeredJust =
+    result.mission === 'just' && sweepEntries.some((e) => e.justSnapCount !== undefined);
+  const hasMultiSnapLayers =
+    result.mission === 'just' &&
+    justSnapTiers.length > 1 &&
+    layerSweepEntries.some((e) => e.justSnapCount !== undefined);
+
+  const [activeSnapLayer, setActiveSnapLayer] = useState<'all' | number>('all');
+  const effectiveSnapLayer: 'all' | number =
+    hasMultiSnapLayers &&
+    (activeSnapLayer === 'all' || justSnapTiers.some((t) => t.snapCount === activeSnapLayer))
+      ? activeSnapLayer
+      : 'all';
+  const isMultiOverlayMode = hasMultiSnapLayers && effectiveSnapLayer === 'all';
+
+  const visibleSweepEntries = useMemo(() => {
+    if (!hasMultiSnapLayers || effectiveSnapLayer === 'all') return layerSweepEntries;
+    return layerSweepEntries.filter((e) => e.justSnapCount === effectiveSnapLayer);
+  }, [hasMultiSnapLayers, effectiveSnapLayer, layerSweepEntries]);
+
+  const visibleParetoEntries = useMemo(
+    () => visibleSweepEntries.filter((e) => e.pareto),
+    [visibleSweepEntries]
+  );
+  const visibleExcludedEntries = useMemo(
+    () => visibleSweepEntries.filter((e) => !e.pareto),
+    [visibleSweepEntries]
+  );
+  const visibleUnreachableCount = visibleExcludedEntries.filter(
+    (e) => e.nonParetoReason === 'unreachable'
+  ).length;
+  const visibleDominatedCount = visibleExcludedEntries.length - visibleUnreachableCount;
+
+  const earliestLayerByCanonId = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!hasMultiSnapLayers && !zeroBaseEntry) return map;
+    if (zeroBaseEntry) {
+      map.set(deckCanonicalId(zeroBaseEntry.members, zeroBaseEntry.snaps), 0);
+    }
+    for (const e of paretoEntries) {
+      if (e.justSnapCount === undefined) continue;
+      const cid = deckCanonicalId(e.members, e.snaps);
+      const prev = map.get(cid);
+      if (prev === undefined || e.justSnapCount < prev) {
+        map.set(cid, e.justSnapCount);
+      }
+    }
+    return map;
+  }, [hasMultiSnapLayers, zeroBaseEntry, paretoEntries]);
+
+  const activeJustTierDisplay = useMemo(() => {
+    if (result.mission !== 'just') return null;
+    const sc =
+      activeSweepEntry?.justSnapCount ??
+      activeSel?.snapshot.justSnapCount ??
+      activeSel?.intent.justSnapCount ??
+      justSnapTiers[0]?.snapCount;
+    const pct = activeSweepEntry?.justWindowPercent ?? activeSel?.snapshot.justWindowPercent;
+    const ms = activeSweepEntry?.justWindowMs ?? activeSel?.snapshot.justWindowMs;
+    if (sc !== undefined && pct !== undefined && ms !== undefined) {
+      return { snapCount: sc, percent: pct, minimumMs: ms };
+    }
+    if (sc !== undefined) {
+      const hit = justSnapTiers.find((t) => t.snapCount === sc);
+      if (hit) return hit;
+    }
+    if (justSnapTiers[0]) return justSnapTiers[0];
+    if (result.appliedJustWindowMs) {
+      return {
+        snapCount: 1,
+        percent: Math.round((result.appliedJustWindowMs / baseJustMs - 1) * 100),
+        minimumMs: result.appliedJustWindowMs,
+      };
+    }
+    return null;
+  }, [
+    result.mission,
+    result.appliedJustWindowMs,
+    activeSweepEntry,
+    activeSel,
+    justSnapTiers,
+    baseJustMs,
+  ]);
   const selRes = result.selectionResolution ?? null;
   const dominatorIds = selRes?.dominatorIds ?? [];
   const dominatorSet = new Set(dominatorIds);
@@ -143,13 +256,13 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
   const activeLossPct =
     activeSweepEntry?.scoreLossPercent ?? activeSel?.snapshot.scoreLossPercent;
 
-  const baseSnapshot: DeckSnapshot | null = baseEntry
+  const refBaseSnapshot: DeckSnapshot | null = refBaseEntry
     ? {
-        leader: baseEntry.members[0],
-        members: baseEntry.members,
-        snaps: baseEntry.snaps,
-        score: baseEntry.score,
-        power: baseEntry.power,
+        leader: refBaseEntry.members[0],
+        members: refBaseEntry.members,
+        snaps: refBaseEntry.snaps,
+        score: refBaseEntry.score,
+        power: refBaseEntry.power,
       }
     : null;
 
@@ -158,8 +271,59 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
   const [paretoXMode, setParetoXMode] = useState<'loss' | 'score'>('loss');
   const [showCeiling, setShowCeiling] = useState(false);
   const [activeTab, setActiveTab] = useState<'pareto' | 'growth'>('pareto');
+  const [scrollRequest, setScrollRequest] = useState<{ id: string; seq: number } | null>(null);
   const sweepRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const dominatedDetailsRef = useRef<HTMLDetailsElement | null>(null);
+
+  const mainDeckSnapCount: number | undefined =
+    result.mission === 'just'
+      ? activeSweepEntry?.justSnapCount ??
+        activeSel?.snapshot.justSnapCount ??
+        activeSel?.intent.justSnapCount ??
+        baseEntry?.justSnapCount ??
+        justSnapTiers[0]?.snapCount
+      : undefined;
+
+  const [expandedSnapLayers, setExpandedSnapLayers] = useState<Set<number>>(() =>
+    mainDeckSnapCount !== undefined ? new Set([mainDeckSnapCount]) : new Set()
+  );
+  const userTouchedLayersRef = useRef(false);
+  const prevRuleIdRef = useRef(result.ruleId);
+
+  useEffect(() => {
+    if (prevRuleIdRef.current !== result.ruleId) {
+      prevRuleIdRef.current = result.ruleId;
+      userTouchedLayersRef.current = false;
+      setExpandedSnapLayers(
+        mainDeckSnapCount !== undefined ? new Set([mainDeckSnapCount]) : new Set()
+      );
+      return;
+    }
+    if (!userTouchedLayersRef.current && mainDeckSnapCount !== undefined) {
+      setExpandedSnapLayers((prev) =>
+        prev.size === 1 && prev.has(mainDeckSnapCount) ? prev : new Set([mainDeckSnapCount])
+      );
+    }
+  }, [result.ruleId, mainDeckSnapCount]);
+
+  const toggleSnapLayerExpanded = (snapCount: number) => {
+    userTouchedLayersRef.current = true;
+    setExpandedSnapLayers((prev) => {
+      const next = new Set(prev);
+      if (next.has(snapCount)) next.delete(snapCount);
+      else next.add(snapCount);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!scrollRequest) return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = sweepRowRefs.current.get(scrollRequest.id);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [scrollRequest]);
 
   const progression = useMemo(() => buildProgressionLookup(catalog), [catalog]);
   const ownedByKey = useMemo(
@@ -181,6 +345,14 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
 
   const externalPotentialCount = useMemo(() => {
     if (!hasUserBox || settings.scope === 'theoretical' || !result.growthAnalysis) return 0;
+    const expectedSnap = activeJustTierDisplay?.snapCount;
+    if (
+      hasLayeredJust &&
+      expectedSnap !== undefined &&
+      result.growthAnalysis.justSnapCount !== expectedSnap
+    ) {
+      return 0;
+    }
     const activeSet = new Set(activeMembers);
     return result.growthAnalysis.potentialMembers.filter((p) => {
       if (activeSet.has(p.memberKey)) return false;
@@ -193,6 +365,8 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
     hasUserBox,
     settings.scope,
     result.growthAnalysis,
+    hasLayeredJust,
+    activeJustTierDisplay?.snapCount,
     activeMembers,
     ownedByKey,
     catalog.members,
@@ -209,24 +383,59 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
     const entry = sweepEntries.find((e) => e.id === id);
     if (entry && !entry.pareto && dominatedDetailsRef.current) {
       dominatedDetailsRef.current.open = true;
+    } else if (entry && isMultiOverlayMode) {
+      const targetSnap = entry.kind === 'zero-base' ? 0 : entry.justSnapCount;
+      if (targetSnap !== undefined) {
+        userTouchedLayersRef.current = true;
+        setExpandedSnapLayers((prev) => {
+          if (prev.has(targetSnap)) return prev;
+          const next = new Set(prev);
+          next.add(targetSnap);
+          return next;
+        });
+      }
     }
     setSelectedSweepId(id);
-    window.requestAnimationFrame(() => {
-      const el = sweepRowRefs.current.get(id);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    });
+    setScrollRequest((prev) => ({ id, seq: (prev?.seq ?? 0) + 1 }));
   };
+
+  const renderDisclosureTriangle = (isOpen: boolean) => (
+    <svg
+      className={`just-layer-caret ${isOpen ? 'just-layer-caret--open' : ''}`}
+      width="10"
+      height="10"
+      viewBox="0 0 10 10"
+      aria-hidden="true"
+    >
+      <polygon points="2.5,1.5 8.5,5 2.5,8.5" fill="currentColor" />
+    </svg>
+  );
 
   const renderSweepCard = (entry: SweepDeckEntry, idx: number, showDiffVsBase: boolean) => {
     const isBase = entry.kind === 'base';
+    const isZeroBase = entry.kind === 'zero-base';
+    const isSnapBase = entry.kind === 'snap-base';
+    const isRefBase = isZeroBase || (!zeroBaseEntry && isBase);
     const isAdopted = Boolean(entry.pareto && entry.id === adoptedId);
     const isDominator = Boolean(entry.pareto && dominatorSet.has(entry.id));
     const isPrevDeck = Boolean(prevDeckId && entry.id === prevDeckId && prevDeckStillOnPareto);
     const isHighlighted = hoveredSweepId === entry.id || selectedSweepId === entry.id;
+    const canonId =
+      hasMultiSnapLayers || Boolean(zeroBaseEntry)
+        ? deckCanonicalId(entry.members, entry.snaps)
+        : '';
+    const earliestLayer =
+      (hasMultiSnapLayers || Boolean(zeroBaseEntry)) && entry.justSnapCount !== undefined
+        ? earliestLayerByCanonId.get(canonId)
+        : undefined;
+    const sameAsEarlierLayer =
+      earliestLayer !== undefined &&
+      entry.justSnapCount !== undefined &&
+      earliestLayer < entry.justSnapCount;
     const vsBaseDiff =
-      showDiffVsBase && !isBase && baseSnapshot
+      showDiffVsBase && !isRefBase && refBaseSnapshot
         ? computeDeckDiff(
-            baseSnapshot,
+            refBaseSnapshot,
             {
               leader: entry.members[0],
               members: entry.members,
@@ -238,6 +447,13 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
           )
         : null;
     const extraSources = entry.sources.filter((s) => s !== entry.label);
+    const layerColor =
+      entry.justSnapCount !== undefined ? getJustLayerColor(entry.justSnapCount) : undefined;
+    const showRankTierBadge =
+      !isRefBase &&
+      entry.rankTier &&
+      entry.rankTier !== 'base' &&
+      entry.scoreLossPercent > 0.05;
 
     return (
       <div
@@ -248,7 +464,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
         }}
         onMouseEnter={() => setHoveredSweepId(entry.id)}
         onMouseLeave={() => setHoveredSweepId((prev) => (prev === entry.id ? null : prev))}
-        className={`sweep-row ${isBase ? 'sweep-row--base' : ''} ${
+        className={`sweep-row ${isBase || isZeroBase ? 'sweep-row--base' : ''} ${
           !entry.pareto ? 'sweep-row--dominated' : ''
         } ${isAdopted ? 'sweep-row--adopted' : ''} ${
           isHighlighted ? 'sweep-row--active' : ''
@@ -256,9 +472,29 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
       >
         <div className="sweep-row__info">
           <div className="sweep-row__badges">
+            {(hasMultiSnapLayers || Boolean(zeroBaseEntry)) &&
+              entry.justSnapCount !== undefined &&
+              layerColor && (
+                <span
+                  className="badge tabular"
+                  style={{
+                    color: layerColor,
+                    borderColor: `${layerColor}66`,
+                    background: `${layerColor}1a`,
+                    fontWeight: 700,
+                  }}
+                  title={
+                    entry.justWindowPercent !== undefined && entry.justWindowMs !== undefined
+                      ? `${entry.justSnapCount}장 (${formatJustTierWindow(entry.justWindowPercent, entry.justWindowMs)})`
+                      : `${entry.justSnapCount}장`
+                  }
+                >
+                  {entry.justSnapCount}장
+                </span>
+              )}
             <span
               className={`badge ${
-                isBase
+                isBase || isZeroBase || isSnapBase
                   ? 'badge--changed'
                   : entry.kind === 'sections'
                   ? 'badge--ok'
@@ -268,9 +504,14 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               }`}
               style={entry.kind === 'candidates' ? { color: '#d8b4fe', borderColor: 'rgba(192,132,252,0.35)' } : undefined}
             >
-              {isBase ? '기준 1위' : `#${idx + 1} ${entry.label}`}
+              {isBase || isZeroBase || isSnapBase ? entry.label : `#${idx + 1} ${entry.label}`}
             </span>
-            {!isBase && entry.rankTier && entry.rankTier !== 'base' && (() => {
+            {sameAsEarlierLayer && (
+              <span className="rule-chip" title={`${earliestLayer}장 최적 덱과 완전히 동일한 편성`}>
+                {earliestLayer}장 덱과 동일
+              </span>
+            )}
+            {showRankTierBadge && entry.rankTier && entry.rankTier !== 'base' && (() => {
               const tierMeta = RANK_TIER_META[entry.rankTier];
               return (
                 <span
@@ -316,7 +557,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               >
                 {isBase ? (
                   <>
-                    <RotateCcw size={11} /> 기준 1위로 복귀
+                    <RotateCcw size={11} /> {zeroBaseEntry ? '1장 기준 1위로 복귀' : '기준 1위로 복귀'}
                   </>
                 ) : (
                   <>
@@ -332,7 +573,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               <div className="sweep-row__metric-label">평균 총점</div>
               <div className="sweep-row__metric-val">
                 {fmtNum(entry.score)}
-                {!isBase && (
+                {!isRefBase && (
                   <span
                     className={entry.scoreDelta >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}
                     style={{ fontSize: 11.5, marginLeft: 6 }}
@@ -348,7 +589,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               <div className="sweep-row__metric-label">실제 {missionMeta.label} 구간 점수</div>
               <div className="sweep-row__metric-val" style={{ color: missionMeta.color }}>
                 {fmtSectionMetric(result.mission, entry.sectionMetric)}
-                {!isBase && (
+                {!isRefBase && (
                   <span
                     className={entry.sectionMetricGainPercent >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}
                     style={{ fontSize: 11.5, marginLeft: 6 }}
@@ -579,7 +820,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                         className="btn btn--xs"
                         onClick={onRevertToBase}
                       >
-                        <RotateCcw size={11} /> 기준 1위로 복귀
+                        <RotateCcw size={11} /> {zeroBaseEntry ? '1장 기준 1위로 복귀' : '기준 1위로 복귀'}
                       </button>
                     </>
                   )}
@@ -594,10 +835,11 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                     ? ` · ${missionMeta.label} ${fmtSectionMetric(result.mission, activeSectionMetric)}`
                     : ''}{' '}
                   · 계산 {(result.elapsedMs / 1000).toFixed(2)}s
-                  {result.appliedJustWindowMs
-                    ? ` · JUST ±${result.appliedJustWindowMs.toFixed(1)}ms (+${Math.round(
-                        (result.appliedJustWindowMs / baseJustMs - 1) * 100
-                      )}%)`
+                  {activeJustTierDisplay
+                    ? ` · JUST ${activeJustTierDisplay.snapCount}장 (${formatJustTierWindow(
+                        activeJustTierDisplay.percent,
+                        activeJustTierDisplay.minimumMs
+                      )})`
                     : ''}
                 </span>
               </div>
@@ -740,12 +982,90 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               <div style={{ fontSize: 11.5, color: 'var(--text-dim)', lineHeight: 1.5 }}>
                 {result.mission === 'luck'
                   ? '기준 1위 덱 대비 LUCK 기여도가 높은 (게이지+pt) 조합(B안 · LIFE보너스 11003 카운트 제외), 다목적 후보, 구간최적 결과를 실측해 파레토 최적 덱만 정리했습니다. 기준 1위 대비 4→1 역전이 불가능한 덱은 지배 후보와 동일하게 파레토에서 제외됩니다.'
+                  : zeroBaseEntry
+                  ? `0장(JUST +0% · ±${baseJustMs}ms) 1위 덱을 별도 기준점으로 삼아 모든 절대선(3→2·2→1·3→1·4→1)과 총점 손실 %를 계산합니다. 파레토 탐색은 상시(풀돌) JUST 스냅 ${
+                      justSnapTiers.length > 1
+                        ? `${justSnapTiers[0].snapCount}~${justSnapTiers[justSnapTiers.length - 1].snapCount}장`
+                        : `${justSnapTiers[0]?.snapCount ?? 1}장`
+                    }에 대해 수행하며, 0장 1위 대비 4→1 역전 불가 덱은 파레토에서 제외합니다.`
+                  : hasMultiSnapLayers
+                  ? `상시(풀돌) JUST 스냅 ${justSnapTiers[0].snapCount}~${justSnapTiers[justSnapTiers.length - 1].snapCount}장 각각에 대해 독립된 파레토를 산출해 비교합니다. 모든 장수는 ${anchorSnapCount ?? 1}장 기준 1위 대비 4→1 역전 불가 덱을 파레토에서 제외합니다.`
                   : `기준 1위 덱에서 ${missionMeta.label} 인원 스윕, 다목적 후보, 구간최적 결과를 실측해 파레토 최적 덱만 정리했습니다. 기준 1위 대비 4→1 역전이 불가능한 덱은 지배 후보와 동일하게 파레토에서 제외됩니다.`}
               </div>
 
-              {sweepEntries.length > 0 && (
+              {hasMultiSnapLayers && (
+                <div className="just-layer-bar tabular">
+                  <button
+                    type="button"
+                    className={`just-layer-chip ${effectiveSnapLayer === 'all' ? 'just-layer-chip--active' : ''}`}
+                    onClick={() => setActiveSnapLayer('all')}
+                  >
+                    <span>전체 겹쳐보기</span>
+                    <span className="just-layer-chip__count">{paretoEntries.length}덱</span>
+                  </button>
+                  {justSnapTiers.map((tier) => {
+                    const tierColor = getJustLayerColor(tier.snapCount);
+                    const tierParetoCnt = paretoEntries.filter(
+                      (e) => e.justSnapCount === tier.snapCount
+                    ).length;
+                    const tierExclCnt = excludedEntries.filter(
+                      (e) => e.justSnapCount === tier.snapCount
+                    ).length;
+                    const isUnreachableLayer =
+                      result.sweepStatus === 'done' && tierParetoCnt === 0 && tierExclCnt > 0;
+                    const hasAdoptedInTier = Boolean(
+                      activeSweepEntry?.justSnapCount === tier.snapCount ||
+                        (activeSel === null && baseEntry?.justSnapCount === tier.snapCount)
+                    );
+                    const isSelectedTier = effectiveSnapLayer === tier.snapCount;
+                    return (
+                      <button
+                        key={tier.snapCount}
+                        type="button"
+                        className={`just-layer-chip ${
+                          isSelectedTier ? 'just-layer-chip--active' : ''
+                        } ${isUnreachableLayer ? 'just-layer-chip--unreachable' : ''}`}
+                        style={
+                          isSelectedTier
+                            ? {
+                                borderColor: tierColor,
+                                background: `${tierColor}22`,
+                              }
+                            : undefined
+                        }
+                        onClick={() => setActiveSnapLayer(tier.snapCount)}
+                      >
+                        <span className="pareto-dot" style={{ background: tierColor }} />
+                        <span>{tier.snapCount}장</span>
+                        <span className="just-layer-chip__window">
+                          ({formatJustTierWindow(tier.percent, tier.minimumMs)})
+                        </span>
+                        {hasAdoptedInTier && <Pin size={10} color="#2dd4bf" />}
+                        <span
+                          className="just-layer-chip__count"
+                          style={
+                            isUnreachableLayer
+                              ? { color: '#fda4af', background: 'rgba(244, 63, 94, 0.16)' }
+                              : undefined
+                          }
+                        >
+                          {tierParetoCnt > 0
+                            ? `${tierParetoCnt}덱`
+                            : isUnreachableLayer
+                            ? '역전불가'
+                            : result.sweepStatus === 'running'
+                            ? '…'
+                            : '0덱'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {(visibleSweepEntries.length > 0 || zeroBaseEntry) && (
                 <ParetoChart
-                  entries={sweepEntries}
+                  entries={visibleSweepEntries}
                   mission={result.mission}
                   missionLabel={missionMeta.label}
                   missionColor={missionMeta.color}
@@ -758,31 +1078,175 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                   onXModeChange={setParetoXMode}
                   showCeiling={showCeiling}
                   onShowCeilingChange={setShowCeiling}
-                  ceilingPoints={result.growthAnalysis?.virtualCeiling}
+                  ceilingPoints={
+                    !hasMultiSnapLayers
+                      ? !zeroBaseEntry ||
+                        result.growthAnalysis?.justSnapCount === (anchorSnapCount ?? 1)
+                        ? result.growthAnalysis?.virtualCeiling
+                        : undefined
+                      : effectiveSnapLayer !== 'all' &&
+                        result.growthAnalysis?.justSnapCount === effectiveSnapLayer
+                      ? result.growthAnalysis?.virtualCeiling
+                      : undefined
+                  }
                   rankCutoffs={rankCutoffs}
+                  multiLayerMode={hasMultiSnapLayers && effectiveSnapLayer === 'all'}
+                  justSnapTiers={justSnapTiers}
+                  anchorSnapCount={anchorSnapCount}
+                  baseScoreForLoss={refBaseEntry?.score}
+                  referenceBaseEntry={zeroBaseEntry}
                   onHover={setHoveredSweepId}
                   onSelect={handleSelectSweepEntry}
                   onAdopt={onAdoptDeck}
                 />
               )}
 
-              {paretoEntries.length > 0 && (
-                <div className="sweep-list">
-                  {paretoEntries.map((entry, idx) => renderSweepCard(entry, idx, true))}
-                </div>
-              )}
+              {zeroBaseEntry &&
+                (isMultiOverlayMode ? (
+                  (() => {
+                    const isZeroExpanded = expandedSnapLayers.has(0);
+                    const isZeroAdopted = zeroBaseEntry.id === adoptedId;
+                    return (
+                      <div className="just-zero-ref-box just-zero-ref-box--collapsible">
+                        <button
+                          type="button"
+                          className="just-zero-ref-box__head just-zero-ref-box__head--toggle tabular"
+                          aria-expanded={isZeroExpanded}
+                          onClick={() => toggleSnapLayerExpanded(0)}
+                        >
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                            {renderDisclosureTriangle(isZeroExpanded)}
+                            <span
+                              className="pareto-dot"
+                              style={{ background: '#f8fafc', border: '2px solid #fbbf24', width: 9, height: 9 }}
+                            />
+                            <strong style={{ color: '#fde68a' }}>0장 기준 1위 덱</strong>
+                            <span style={{ color: 'var(--text-dim)', fontSize: 11.5 }}>
+                              {formatJustTierWindow(
+                                zeroBaseEntry.justWindowPercent ?? 0,
+                                zeroBaseEntry.justWindowMs ?? baseJustMs
+                              )}
+                            </span>
+                            <span className="badge badge--changed">절대선 기준 (0%)</span>
+                            {isZeroAdopted && (
+                              <span className="badge badge--adopted">
+                                <Pin size={10} /> 메인 사용 중
+                              </span>
+                            )}
+                          </span>
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            3→2 · 2→1 · 3→1 · 4→1 절대선 기준점 (별도 표시 · 채택 가능)
+                          </span>
+                        </button>
+                        {isZeroExpanded && (
+                          <div className="just-zero-ref-box__body">
+                            {renderSweepCard(zeroBaseEntry, 0, false)}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()
+                ) : (
+                  <div className="just-zero-ref-box">
+                    <div className="just-zero-ref-box__head tabular">
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                        <span
+                          className="pareto-dot"
+                          style={{ background: '#f8fafc', border: '2px solid #fbbf24', width: 9, height: 9 }}
+                        />
+                        <strong style={{ color: '#fde68a' }}>0장 기준 1위 덱</strong>
+                        <span style={{ color: 'var(--text-dim)', fontSize: 11.5 }}>
+                          {formatJustTierWindow(
+                            zeroBaseEntry.justWindowPercent ?? 0,
+                            zeroBaseEntry.justWindowMs ?? baseJustMs
+                          )}
+                        </span>
+                        <span className="badge badge--changed">절대선 기준 (0%)</span>
+                      </span>
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        3→2 · 2→1 · 3→1 · 4→1 절대선 기준점 (별도 표시 · 채택 가능)
+                      </span>
+                    </div>
+                    {renderSweepCard(zeroBaseEntry, 0, false)}
+                  </div>
+                ))}
 
-              {excludedEntries.length > 0 && (
+              {isMultiOverlayMode ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {justSnapTiers.map((tier) => {
+                    const tierPareto = visibleParetoEntries.filter(
+                      (e) => e.justSnapCount === tier.snapCount
+                    );
+                    if (tierPareto.length === 0) return null;
+                    const tierColor = getJustLayerColor(tier.snapCount);
+                    const isExpanded = expandedSnapLayers.has(tier.snapCount);
+                    const hasAdoptedInTier = tierPareto.some((e) => e.id === adoptedId);
+                    return (
+                      <div key={tier.snapCount} className="just-layer-group">
+                        <button
+                          type="button"
+                          className="just-layer-group__head just-layer-group__head--toggle tabular"
+                          style={{ borderLeftColor: tierColor }}
+                          aria-expanded={isExpanded}
+                          onClick={() => toggleSnapLayerExpanded(tier.snapCount)}
+                        >
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
+                            {renderDisclosureTriangle(isExpanded)}
+                            <span className="pareto-dot" style={{ background: tierColor }} />
+                            <strong style={{ color: '#f8fafc' }}>{tier.snapCount}장</strong>
+                            <span style={{ color: 'var(--text-dim)', fontSize: 11.5 }}>
+                              {formatJustTierWindow(tier.percent, tier.minimumMs)}
+                            </span>
+                            {tier.snapCount === anchorSnapCount && (
+                              <span className="badge badge--info">기본 메인 레이어</span>
+                            )}
+                            {hasAdoptedInTier && (
+                              <span className="badge badge--adopted">
+                                <Pin size={10} /> 메인 사용 중
+                              </span>
+                            )}
+                          </span>
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            파레토 {tierPareto.length}덱
+                          </span>
+                        </button>
+                        {isExpanded && (
+                          <div className="sweep-list">
+                            {tierPareto.map((entry, idx) => renderSweepCard(entry, idx, true))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : visibleParetoEntries.length > 0 ? (
+                <div className="sweep-list">
+                  {visibleParetoEntries.map((entry, idx) => renderSweepCard(entry, idx, true))}
+                </div>
+              ) : hasMultiSnapLayers && effectiveSnapLayer !== 'all' ? (
+                <div className="empty-rule-body" style={{ padding: '14px 12px' }}>
+                  <span>
+                    {effectiveSnapLayer}장은 {zeroBaseEntry ? '0장' : `${anchorSnapCount ?? 1}장`} 기준 1위 대비 4→1 역전이 불가능하거나 탐색 가능한 덱이 없습니다.
+                    {visibleExcludedEntries.length > 0
+                      ? ' 아래 제외 후보에서 해당 장수 기준 1위 점수를 확인할 수 있습니다.'
+                      : ''}
+                  </span>
+                </div>
+              ) : null}
+
+              {visibleExcludedEntries.length > 0 && (
                 <details ref={dominatedDetailsRef} style={{ marginTop: 4 }}>
                   <summary style={{ fontSize: 12, color: 'var(--text-dim)', cursor: 'pointer' }}>
-                    {unreachableCount > 0 && dominatedCount > 0
-                      ? `파레토 제외 후보 ${excludedEntries.length}개 보기 (4→1 역전 불가 ${unreachableCount} · 완전 지배 ${dominatedCount})`
-                      : unreachableCount > 0
-                      ? `4→1 역전 불가 후보 ${unreachableCount}개 보기 (기준 1위 4~5위 대비 1위 역전 불가)`
-                      : `완전 지배된 후보 ${dominatedCount}개 보기 (총점·${missionMeta.label} 점수 모두 상위 덱에 밀림)`}
+                    {visibleUnreachableCount > 0 && visibleDominatedCount > 0
+                      ? `파레토 제외 후보 ${visibleExcludedEntries.length}개 보기 (4→1 역전 불가 ${visibleUnreachableCount} · 완전 지배 ${visibleDominatedCount})`
+                      : visibleUnreachableCount > 0
+                      ? `4→1 역전 불가 후보 ${visibleUnreachableCount}개 보기 (${
+                          zeroBaseEntry ? '0장 ' : anchorSnapCount ? `${anchorSnapCount}장 ` : ''
+                        }기준 1위 4~5위 대비 1위 역전 불가)`
+                      : `완전 지배된 후보 ${visibleDominatedCount}개 보기 (총점·${missionMeta.label} 점수 모두 상위 덱에 밀림)`}
                   </summary>
                   <div className="sweep-list" style={{ marginTop: 10 }}>
-                    {excludedEntries.map((entry, idx) => renderSweepCard(entry, idx, true))}
+                    {visibleExcludedEntries.map((entry, idx) => renderSweepCard(entry, idx, true))}
                   </div>
                 </details>
               )}
@@ -840,6 +1304,10 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
               adoptedId={adoptedId}
               dominatorIds={dominatorIds}
               previousDeckId={prevDeckStillOnPareto ? prevDeckId : null}
+              activeJustSnapCount={activeJustTierDisplay?.snapCount}
+              anchorSnapCount={anchorSnapCount}
+              baseScoreForLoss={refBaseEntry?.score}
+              zeroBaseEntry={zeroBaseEntry}
               paretoXMode={paretoXMode}
               onParetoXModeChange={setParetoXMode}
               showCeiling={showCeiling}

@@ -142,6 +142,7 @@ function compactImprovementDetail(d: ParetoImprovementDetail): ParetoImprovement
 
 function compactGrowthAnalysis(g: RuleGrowthAnalysis): RuleGrowthAnalysis {
   return {
+    ...(g.justSnapCount !== undefined ? { justSnapCount: g.justSnapCount } : {}),
     perParetoDeck: g.perParetoDeck,
     virtualCeiling: g.virtualCeiling.map(compactFrontierPoint),
     potentialMembers: g.potentialMembers.map((pm) => ({
@@ -151,6 +152,39 @@ function compactGrowthAnalysis(g: RuleGrowthAnalysis): RuleGrowthAnalysis {
     })),
     scannedUnmaxedCount: g.scannedUnmaxedCount,
     elapsedMs: g.elapsedMs,
+  };
+}
+
+function getActiveJustSnapCountForSync(r: RuleResult): number | undefined {
+  if (r.mission !== 'just') return undefined;
+  const hasLayers = Boolean(r.sweepEntries?.some((e) => e.justSnapCount !== undefined));
+  if (!hasLayers) return undefined;
+  const sel = r.selectedDeck ?? null;
+  if (sel) {
+    const matchEntry = r.sweepEntries?.find((e) => e.id === sel.deckId);
+    return (
+      matchEntry?.justSnapCount ??
+      sel.intent.justSnapCount ??
+      sel.snapshot.justSnapCount ??
+      r.justSnapTiers?.[0]?.snapCount
+    );
+  }
+  const baseEntry = r.sweepEntries?.find((e) => e.kind === 'base');
+  return baseEntry?.justSnapCount ?? r.justSnapTiers?.[0]?.snapCount;
+}
+
+function sanitizeRemoteResult(r: RuleResult): RuleResult {
+  const sweepStatus =
+    r.sweepStatus === 'running' ? (r.sweepEntries?.length ? 'done' : 'idle') : r.sweepStatus;
+  const growthStatus =
+    r.growthStatus === 'running' ? (r.growthAnalysis ? 'done' : 'idle') : r.growthStatus;
+  if (sweepStatus === r.sweepStatus && growthStatus === r.growthStatus) return r;
+  return {
+    ...r,
+    sweepStatus,
+    sweepStageText: undefined,
+    growthStatus,
+    growthStageText: undefined,
   };
 }
 
@@ -181,9 +215,13 @@ export function compactResultsForCloud(
     if (r.stopReason !== undefined) item.stopReason = r.stopReason;
     if (r.battleRows?.length) item.battleRows = r.battleRows;
     if (r.appliedJustWindowMs !== undefined) item.appliedJustWindowMs = r.appliedJustWindowMs;
+    if (r.justSnapTiers?.length) item.justSnapTiers = r.justSnapTiers;
     if (r.baseSectionMetric !== undefined) item.baseSectionMetric = r.baseSectionMetric;
     if (r.baseSectionMetrics !== undefined) item.baseSectionMetrics = r.baseSectionMetrics;
-    if (r.sweepStatus !== undefined) item.sweepStatus = r.sweepStatus;
+    if (r.sweepStatus !== undefined) {
+      item.sweepStatus =
+        r.sweepStatus === 'running' ? (r.sweepEntries?.length ? 'done' : 'idle') : r.sweepStatus;
+    }
     if (r.sweepEntries?.length) {
       item.sweepEntries = r.sweepEntries.map((e) => {
         const { slotPowers: _ignored, ...rest } = e;
@@ -192,7 +230,10 @@ export function compactResultsForCloud(
     }
     if (r.sweepElapsedMs !== undefined) item.sweepElapsedMs = r.sweepElapsedMs;
     if (r.rankCutoffs !== undefined) item.rankCutoffs = r.rankCutoffs;
-    if (r.growthStatus !== undefined) item.growthStatus = r.growthStatus;
+    if (r.growthStatus !== undefined) {
+      item.growthStatus =
+        r.growthStatus === 'running' ? (r.growthAnalysis ? 'done' : 'idle') : r.growthStatus;
+    }
     if (r.growthAnalysis !== undefined) {
       item.growthAnalysis = compactGrowthAnalysis(r.growthAnalysis);
     }
@@ -273,29 +314,43 @@ export function mergeCloudPayload(
             lRes.growthStatus === 'running')
       );
       if (rRes && rRes.status === 'done' && !localRuleActive) {
+        const cleanRemote = sanitizeRemoteResult(rRes);
         const lAt = lRes?.computedAt ?? 0;
-        const rAt = rRes.computedAt ?? 0;
+        const rAt = cleanRemote.computedAt ?? 0;
         if (rAt > lAt) {
-          mergedResults[rid] = rRes;
+          mergedResults[rid] = cleanRemote;
           changedFromRemote = true;
         } else if (rAt === lAt && lRes) {
           let nextRes = lRes;
           let updated = false;
           const lSelAt = lRes.selectedDeckUpdatedAt ?? 0;
-          const rSelAt = rRes.selectedDeckUpdatedAt ?? 0;
+          const rSelAt = cleanRemote.selectedDeckUpdatedAt ?? 0;
           if (rSelAt > lSelAt) {
             nextRes = {
               ...nextRes,
-              selectedDeck: rRes.selectedDeck ?? null,
+              selectedDeck: cleanRemote.selectedDeck ?? null,
               selectedDeckUpdatedAt: rSelAt,
-              selectionResolution: rRes.selectionResolution ?? null,
+              selectionResolution: cleanRemote.selectionResolution ?? null,
             };
+            const targetSnapAfterSel = getActiveJustSnapCountForSync(nextRes);
+            if (
+              targetSnapAfterSel !== undefined &&
+              nextRes.growthAnalysis &&
+              nextRes.growthAnalysis.justSnapCount !== targetSnapAfterSel
+            ) {
+              nextRes = {
+                ...nextRes,
+                growthStatus: 'idle',
+                growthStageText: undefined,
+                growthAnalysis: undefined,
+              };
+            }
             updated = true;
           }
           if (
             nextRes.diff &&
-            rRes.diff &&
-            rRes.diff.acknowledged &&
+            cleanRemote.diff &&
+            cleanRemote.diff.acknowledged &&
             !nextRes.diff.acknowledged
           ) {
             nextRes = { ...nextRes, diff: { ...nextRes.diff, acknowledged: true } };
@@ -303,8 +358,8 @@ export function mergeCloudPayload(
           }
           if (
             nextRes.selectionResolution?.needsReview &&
-            rRes.selectionResolution &&
-            !rRes.selectionResolution.needsReview
+            cleanRemote.selectionResolution &&
+            !cleanRemote.selectionResolution.needsReview
           ) {
             nextRes = {
               ...nextRes,
@@ -318,16 +373,24 @@ export function mergeCloudPayload(
             };
             updated = true;
           }
+          const targetSnap = getActiveJustSnapCountForSync(nextRes);
+          const remoteGrowthMatches =
+            targetSnap === undefined || cleanRemote.growthAnalysis?.justSnapCount === targetSnap;
+          const localNeedsGrowth =
+            nextRes.growthStatus !== 'done' ||
+            !nextRes.growthAnalysis ||
+            (targetSnap !== undefined && nextRes.growthAnalysis.justSnapCount !== targetSnap);
           if (
-            rRes.growthStatus === 'done' &&
-            rRes.growthAnalysis &&
-            nextRes.growthStatus !== 'done'
+            cleanRemote.growthStatus === 'done' &&
+            cleanRemote.growthAnalysis &&
+            remoteGrowthMatches &&
+            localNeedsGrowth
           ) {
             nextRes = {
               ...nextRes,
               growthStatus: 'done',
               growthStageText: undefined,
-              growthAnalysis: rRes.growthAnalysis,
+              growthAnalysis: cleanRemote.growthAnalysis,
             };
             updated = true;
           }

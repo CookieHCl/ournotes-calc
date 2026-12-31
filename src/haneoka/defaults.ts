@@ -65,9 +65,9 @@ export function createDefaultRuleSettings(mission: MissionKey): RuleSettings {
     battleSort: 'mean',
     battleCustomOpponentIds: [],
     battleRanks: [1, 1, 1],
-    justWindowMode: 'off',
+    justWindowMode: mission === 'just' ? 'steady' : 'off',
     justWindowUnit: 'snaps',
-    justWindowSnapCount: 0,
+    justWindowSnapCount: mission === 'just' ? 1 : 0,
     justWindowPercent: 0,
     justWindowMs: 0,
     justCoveragePercent: 0,
@@ -157,6 +157,7 @@ export function normalizeRuleSettings(
     ...base,
     ...raw,
     // Passively locked to Haneoka Score-Max [1,1,1] + All Perfect + Auto sampling + No timeout
+    // and steady JUST snap-count layered Pareto (1장 anchor -> 1..N장 auto sweep)
     mode: 'score',
     ranks: [1, 1, 1],
     playMode: 'ap',
@@ -167,6 +168,15 @@ export function normalizeRuleSettings(
     seeds: 0,
     timeLimitMs: null,
     battleRanks: [1, 1, 1],
+    justWindowMode: mission === 'just' ? 'steady' : 'off',
+    justWindowUnit: 'snaps',
+    justWindowSnapCount: mission === 'just' ? 1 : 0,
+    justWindowPercent: 0,
+    justWindowMs: 0,
+    justCoveragePercent: 0,
+    justDurationSeconds: 0,
+    justContinuousSeconds: 0,
+    minComboBonus: 1,
     minMissionMembers: normalizedMinMission,
     minLuckGaugeMembers,
     minLuckPtMembers,
@@ -235,10 +245,11 @@ export function computeRuleInputHash(params: {
   snaps: BoxSnap[];
   player: PlayerBonuses;
   resolvedJustMs: number;
+  justSnapTiersSig?: string;
   customOpponentSig: unknown;
 }): string {
   return stableHash({
-    v: 2,
+    v: params.mission === 'just' ? 3 : 2,
     s: params.server,
     r: params.releaseId,
     e: params.engineVersion,
@@ -247,6 +258,7 @@ export function computeRuleInputHash(params: {
     mt: params.musicType,
     cfg: params.settings,
     jm: Math.round(params.resolvedJustMs * 1000) / 1000,
+    ...(params.justSnapTiersSig !== undefined ? { jt: params.justSnapTiersSig } : {}),
     bm: params.bandMembers,
     sn: params.snaps,
     pl: params.player,

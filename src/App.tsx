@@ -52,7 +52,11 @@ import {
   deckCanonicalId,
   resolveSelectionAfterSweep,
 } from './haneoka/gekisoSweep';
-import { resolveJustWindow } from './haneoka/justSnaps';
+import {
+  formatJustTierWindow,
+  getSteadyJustSnapTiers,
+  resolveJustWindow,
+} from './haneoka/justSnaps';
 import { buildProgressionLookup, getMemberGrowthStatus } from './haneoka/progression';
 import { idbGet, idbSet } from './storage/db';
 import {
@@ -73,7 +77,9 @@ import type {
   DeckSnapshot,
   EngineHit,
   HaneokaCatalog,
+  JustSnapTierInfo,
   MissionKey,
+  RuleGrowthAnalysis,
   RuleId,
   RuleResult,
   RuleSettings,
@@ -124,6 +130,22 @@ function extractActiveDeckSnapshot(
     };
   }
   return extractDeckSnapshot(res.hits, res.battleRows, battleSort);
+}
+
+function getActiveJustSnapCount(res: RuleResult | undefined): number | undefined {
+  if (!res || res.mission !== 'just') return undefined;
+  const activeSel = res.selectedDeck ?? null;
+  if (activeSel) {
+    const matchEntry = res.sweepEntries?.find((e) => e.id === activeSel.deckId);
+    return (
+      matchEntry?.justSnapCount ??
+      activeSel.intent.justSnapCount ??
+      activeSel.snapshot.justSnapCount ??
+      res.justSnapTiers?.[0]?.snapCount
+    );
+  }
+  const baseEntry = res.sweepEntries?.find((e) => e.kind === 'base');
+  return baseEntry?.justSnapCount ?? res.justSnapTiers?.[0]?.snapCount;
 }
 
 function loadSavedRuleSettings(server: ServerId): Record<RuleId, RuleSettings> {
@@ -323,9 +345,59 @@ export default function App() {
     elapsedMs: 0,
   });
   const batchAbortRef = useRef<AbortController | null>(null);
+  // Per-rule Stage 3 concurrency & cache refs (switching JUST snap-count main deck immediately
+  // supersedes any in-flight Stage 3 for that rule without disturbing other rules)
+  const stage3AbortMapRef = useRef<Partial<Record<RuleId, AbortController>>>({});
+  const stage3EpochMapRef = useRef<Partial<Record<RuleId, number>>>({});
+  const stage3TargetSnapMapRef = useRef<Partial<Record<RuleId, number | undefined>>>({});
+  const stage3CacheRef = useRef<Map<string, RuleGrowthAnalysis>>(new Map());
+  const autoHealAttemptedRef = useRef<Partial<Record<RuleId, string>>>({});
+  const ruleHashesRef = useRef<Record<RuleId, string>>({} as Record<RuleId, string>);
   const pendingChangesRef = useRef<BoxChangeEntry[]>([]);
   const pushTimerRef = useRef<number | null>(null);
   const lastFocusPullRef = useRef<number>(0);
+
+  const beginStage3Slot = useCallback(
+    (rid: RuleId, targetSnap: number | undefined, parentSignal?: AbortSignal) => {
+      stage3AbortMapRef.current[rid]?.abort();
+      const ac = new AbortController();
+      stage3AbortMapRef.current[rid] = ac;
+      const epoch = (stage3EpochMapRef.current[rid] ?? 0) + 1;
+      stage3EpochMapRef.current[rid] = epoch;
+      stage3TargetSnapMapRef.current[rid] = targetSnap;
+
+      const onParentAbort = () => ac.abort();
+      if (parentSignal) {
+        if (parentSignal.aborted) ac.abort();
+        else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+      }
+      const cleanup = () => {
+        if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+        if (stage3AbortMapRef.current[rid] === ac) {
+          delete stage3AbortMapRef.current[rid];
+        }
+        if (stage3EpochMapRef.current[rid] === epoch) {
+          delete stage3TargetSnapMapRef.current[rid];
+        }
+      };
+      return { ac, epoch, cleanup };
+    },
+    []
+  );
+
+  const abortAllStage3 = useCallback((clearCache: boolean) => {
+    for (const [k, ac] of Object.entries(stage3AbortMapRef.current)) {
+      ac?.abort();
+      const rid = k as RuleId;
+      stage3EpochMapRef.current[rid] = (stage3EpochMapRef.current[rid] ?? 0) + 1;
+    }
+    stage3AbortMapRef.current = {};
+    stage3TargetSnapMapRef.current = {};
+    if (clearCache) {
+      stage3CacheRef.current.clear();
+      autoHealAttemptedRef.current = {};
+    }
+  }, []);
 
   // Active modals & PWA install prompt
   const [editingRule, setEditingRule] = useState<{ bandId: BandId; mission: MissionKey } | null>(null);
@@ -357,6 +429,7 @@ export default function App() {
   const handleServerChange = (next: ServerId) => {
     if (next === server) return;
     batchAbortRef.current?.abort();
+    abortAllStage3(true);
 
     // Cancel pending timers for the outgoing server and fire detached best-effort flushes
     const prevServer = serverRef.current;
@@ -1160,13 +1233,14 @@ export default function App() {
     };
   }, []);
 
-  // Clean up timers on unmount
+  // Clean up timers and in-flight Stage 3 jobs on unmount
   useEffect(() => {
     return () => {
       if (pushTimerRef.current !== null) window.clearTimeout(pushTimerRef.current);
       if (ghPushTimerRef.current !== null) window.clearTimeout(ghPushTimerRef.current);
+      abortAllStage3(false);
     };
-  }, []);
+  }, [abortAllStage3]);
 
   const handleApplyBoxEdits = useCallback(
     (
@@ -1249,6 +1323,13 @@ export default function App() {
           (cm) => catalog.members[String(cm.cardId)]?.bandId === bandId
         );
         const justRes = resolveJustWindow(catalog, bandId, cfg, effBox.snaps);
+        const justTiers =
+          m.key === 'just'
+            ? getSteadyJustSnapTiers(catalog, bandId, effBox.snaps, cfg)
+            : undefined;
+        const justSnapTiersSig = justTiers
+          ? justTiers.map((t) => `${t.snapCount}:${t.percent}`).join(',')
+          : undefined;
         const customOppSig =
           cfg.mode === 'battle' && cfg.battleSource === 'custom'
             ? cfg.battleCustomOpponentIds.map((id) => box.teams.find((t) => t.id === id))
@@ -1265,12 +1346,14 @@ export default function App() {
           snaps: effBox.snaps,
           player: effBox.player,
           resolvedJustMs: justRes.minimumMs,
+          justSnapTiersSig,
           customOpponentSig: customOppSig,
         });
       }
     }
     return out;
   }, [catalog, box, manifest, ruleSettings, server, effectiveMusicType]);
+  ruleHashesRef.current = ruleHashes;
 
   const dirtyRuleIds = useMemo(() => {
     const list: RuleId[] = [];
@@ -1304,8 +1387,16 @@ export default function App() {
     ) => {
       if (!catalog || !box || !targetIds.length) return;
       batchAbortRef.current?.abort();
+      for (const rid of targetIds) {
+        stage3AbortMapRef.current[rid]?.abort();
+        delete stage3AbortMapRef.current[rid];
+        delete stage3TargetSnapMapRef.current[rid];
+        stage3EpochMapRef.current[rid] = (stage3EpochMapRef.current[rid] ?? 0) + 1;
+        delete autoHealAttemptedRef.current[rid];
+      }
       const abortCtrl = new AbortController();
       batchAbortRef.current = abortCtrl;
+      const runStartedEpochMs = Date.now();
 
       setBatchRunning(true);
       const startedAt = performance.now();
@@ -1362,6 +1453,7 @@ export default function App() {
               elapsedMs: 0,
               hits: existing?.hits ?? [],
               battleRows: existing?.battleRows,
+              justSnapTiers: undefined,
               baseSectionMetric: undefined,
               baseSectionMetrics: undefined,
               sweepStatus: 'idle',
@@ -1442,6 +1534,11 @@ export default function App() {
             let baseHitForStage2: EngineHit | null = null;
             let topHitForStage3: EngineHit | null = null;
             let paretoEntriesForStage3: SweepDeckEntry[] = [];
+            let justTiersForRule: JustSnapTierInfo[] | undefined = undefined;
+            let resolvedSelForStage3: DeckSelection | null = null;
+            let anchorBaseRefForStage3: { score: number; floor4: number } | undefined = undefined;
+            let finalHashForRule = '';
+            let ruleComputedAt = 0;
             let stage2Failed = false;
             try {
               const effBox = cfg.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
@@ -1449,6 +1546,13 @@ export default function App() {
                 (cm) => catalog.members[String(cm.cardId)]?.bandId === bandId
               );
               const justRes = resolveJustWindow(catalog, bandId, cfg, effBox.snaps);
+              justTiersForRule =
+                mKey === 'just'
+                  ? getSteadyJustSnapTiers(catalog, bandId, effBox.snaps, cfg)
+                  : undefined;
+              const justSnapTiersSig = justTiersForRule
+                ? justTiersForRule.map((t) => `${t.snapCount}:${t.percent}`).join(',')
+                : undefined;
               const customOppSig =
                 cfg.mode === 'battle' && cfg.battleSource === 'custom'
                   ? cfg.battleCustomOpponentIds.map((id) => box.teams.find((t) => t.id === id))
@@ -1465,8 +1569,10 @@ export default function App() {
                 snaps: effBox.snaps,
                 player: effBox.player,
                 resolvedJustMs: justRes.minimumMs,
+                justSnapTiersSig,
                 customOpponentSig: customOppSig,
               });
+              finalHashForRule = finalHash;
 
               const out = await arenaEnginePool.solveRule(
                 catalog,
@@ -1528,6 +1634,9 @@ export default function App() {
                     }
                   : null;
 
+              const stage1ComputedAt = Date.now();
+              ruleComputedAt = stage1ComputedAt;
+
               setResults((prev) => {
                 const existing = prev[rid];
                 const finalResult: RuleResult = {
@@ -1545,6 +1654,7 @@ export default function App() {
                   hits: out.hits,
                   battleRows: out.battleRows,
                   appliedJustWindowMs: out.appliedJustWindowMs,
+                  justSnapTiers: justTiersForRule,
                   sweepStatus: willRunStage2 ? 'running' : 'idle',
                   sweepStageText: willRunStage2
                     ? deferSelectionToStage2
@@ -1562,7 +1672,7 @@ export default function App() {
                   selectionResolution: deferSelectionToStage2
                     ? existing?.selectionResolution ?? null
                     : stage1Resolution,
-                  computedAt: Date.now(),
+                  computedAt: stage1ComputedAt,
                   diff: deferSelectionToStage2 ? existing?.diff ?? null : stage1Diff,
                 };
                 const next = { ...prev, [rid]: finalResult };
@@ -1651,6 +1761,7 @@ export default function App() {
                             baseSectionMetrics: partial.baseSectionMetrics,
                             sweepEntries: partial.sweepEntries,
                             rankCutoffs: partial.rankCutoffs ?? cur.rankCutoffs,
+                            justSnapTiers: partial.justSnapTiers ?? cur.justSnapTiers,
                           },
                         };
                       });
@@ -1660,6 +1771,34 @@ export default function App() {
                 );
 
                 paretoEntriesForStage3 = sweepOut.sweepEntries.filter((e) => e.pareto);
+                if (sweepOut.justSnapTiers?.length) justTiersForRule = sweepOut.justSnapTiers;
+                const refBaseEntry =
+                  sweepOut.sweepEntries.find((e) => e.kind === 'zero-base') ??
+                  sweepOut.sweepEntries.find((e) => e.kind === 'base');
+                if (refBaseEntry) {
+                  anchorBaseRefForStage3 = {
+                    score: refBaseEntry.score,
+                    floor4:
+                      refBaseEntry.rankScores?.[3] ?? sweepOut.rankCutoffs?.score4to1 ?? 0,
+                  };
+                }
+                const userChangedDuringRun =
+                  (resultsRef.current[rid]?.selectedDeckUpdatedAt ?? 0) > runStartedEpochMs;
+                const resolvedStage2 =
+                  prevSel && !userChangedDuringRun
+                    ? resolveSelectionAfterSweep({
+                        mission: mKey,
+                        previousSelection: prevSel,
+                        sweepEntries: sweepOut.sweepEntries,
+                        previousDeckEval: sweepOut.previousDeckEval,
+                      })
+                    : null;
+                resolvedSelForStage3 = userChangedDuringRun
+                  ? resultsRef.current[rid]?.selectedDeck ?? null
+                  : resolvedStage2?.nextSelection ?? null;
+                const stage2ComputedAt = Date.now();
+                ruleComputedAt = stage2ComputedAt;
+
                 setResults((prev) => {
                   const cur = prev[rid];
                   if (!cur) return prev;
@@ -1668,26 +1807,20 @@ export default function App() {
                   let nextSelectionResolution = cur.selectionResolution ?? null;
                   let nextDiff = cur.diff ?? null;
 
-                  if (prevSel) {
-                    const resolved = resolveSelectionAfterSweep({
-                      mission: mKey,
-                      previousSelection: prevSel,
-                      sweepEntries: sweepOut.sweepEntries,
-                      previousDeckEval: sweepOut.previousDeckEval,
-                    });
-                    nextSelectedDeck = resolved.nextSelection;
-                    nextSelectionResolution = resolved.resolution;
+                  if (resolvedStage2 && (cur.selectedDeckUpdatedAt ?? 0) <= runStartedEpochMs) {
+                    nextSelectedDeck = resolvedStage2.nextSelection;
+                    nextSelectionResolution = resolvedStage2.resolution;
 
-                    if (resolved.resolution.status === 'kept') {
+                    if (resolvedStage2.resolution.status === 'kept') {
                       nextDiff = null;
                     } else {
-                      const nextActiveSnap: DeckSnapshot | null = resolved.activeEntry
+                      const nextActiveSnap: DeckSnapshot | null = resolvedStage2.activeEntry
                         ? {
-                            leader: resolved.activeEntry.members[0],
-                            members: [...resolved.activeEntry.members],
-                            snaps: [...resolved.activeEntry.snaps],
-                            score: resolved.activeEntry.score,
-                            power: resolved.activeEntry.power,
+                            leader: resolvedStage2.activeEntry.members[0],
+                            members: [...resolvedStage2.activeEntry.members],
+                            snaps: [...resolvedStage2.activeEntry.snaps],
+                            score: resolvedStage2.activeEntry.score,
+                            power: resolvedStage2.activeEntry.power,
                           }
                         : extractDeckSnapshot(cur.hits, cur.battleRows, cfg.battleSort);
                       nextDiff = computeDeckDiff(prevSnap, nextActiveSnap, resolvedReason);
@@ -1704,11 +1837,12 @@ export default function App() {
                       sweepStageText: undefined,
                       sweepEntries: sweepOut.sweepEntries,
                       rankCutoffs: sweepOut.rankCutoffs,
+                      justSnapTiers: sweepOut.justSnapTiers ?? cur.justSnapTiers,
                       sweepElapsedMs: sweepOut.sweepElapsedMs,
                       selectedDeck: nextSelectedDeck,
                       selectionResolution: nextSelectionResolution,
                       diff: nextDiff,
-                      computedAt: Date.now(),
+                      computedAt: stage2ComputedAt,
                     },
                   };
                   resultsRef.current = next;
@@ -1742,6 +1876,17 @@ export default function App() {
 
             // Immediately queue Stage 3 for this rule at LOW priority (200+) once its own Stage 2 finishes!
             if (plannedStage3 && topHitForStage3 && !stage2Failed && !abortCtrl.signal.aborted) {
+              const activeEntryForStage3 = resolvedSelForStage3
+                ? paretoEntriesForStage3.find((e) => e.id === resolvedSelForStage3!.deckId)
+                : paretoEntriesForStage3.find((e) => e.kind === 'base');
+              const targetJustSnapCount =
+                mKey === 'just'
+                  ? activeEntryForStage3?.justSnapCount ??
+                    resolvedSelForStage3?.intent.justSnapCount ??
+                    resolvedSelForStage3?.snapshot.justSnapCount ??
+                    justTiersForRule?.[0]?.snapCount
+                  : undefined;
+
               const stage3ParetoInput: SweepDeckEntry[] =
                 paretoEntriesForStage3.length > 0
                   ? paretoEntriesForStage3
@@ -1751,6 +1896,9 @@ export default function App() {
                         label: '기준 1위',
                         sources: ['기준 1위'],
                         kind: 'base',
+                        ...(targetJustSnapCount !== undefined
+                          ? { justSnapCount: targetJustSnapCount }
+                          : {}),
                         members: [...topHitForStage3.members],
                         snaps: [...topHitForStage3.snaps],
                         power: topHitForStage3.power,
@@ -1765,14 +1913,21 @@ export default function App() {
                       },
                     ];
 
+              const stage3Slot = beginStage3Slot(rid, targetJustSnapCount, abortCtrl.signal);
+              const stage3BoxSeq = boxMutationSeqRef.current;
+              const stage3CacheKey = `${server}|${rid}|${ruleComputedAt}|${finalHashForRule}|b${stage3BoxSeq}|${targetJustSnapCount ?? 'single'}`;
+
               setResults((prev) =>
-                prev[rid]
+                prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
                   ? {
                       ...prev,
                       [rid]: {
                         ...prev[rid]!,
                         growthStatus: 'running',
-                        growthStageText: '3단계 대기 중 (1·2단계 우선)…',
+                        growthStageText:
+                          targetJustSnapCount !== undefined
+                            ? `${targetJustSnapCount}장 · 3단계 대기 중 (1·2단계 우선)…`
+                            : '3단계 대기 중 (1·2단계 우선)…',
                       },
                     }
                   : prev
@@ -1794,20 +1949,44 @@ export default function App() {
                   stage3ParetoInput,
                   {
                     onStage: (growthStageText) => {
+                      if (
+                        stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
+                        serverRef.current !== server
+                      ) {
+                        return;
+                      }
+                      const formatted =
+                        targetJustSnapCount !== undefined
+                          ? `${targetJustSnapCount}장 · ${growthStageText}`
+                          : growthStageText;
                       setResults((prev) =>
-                        prev[rid]
-                          ? { ...prev, [rid]: { ...prev[rid]!, growthStageText } }
+                        prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
+                          ? { ...prev, [rid]: { ...prev[rid]!, growthStageText: formatted } }
                           : prev
                       );
                     },
                   },
-                  abortCtrl.signal,
-                  200
+                  stage3Slot.ac.signal,
+                  200,
+                  {
+                    targetJustSnapCount,
+                    anchorBaseRef: anchorBaseRefForStage3,
+                  }
                 );
+
+                if (
+                  stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
+                  serverRef.current !== server
+                ) {
+                  return;
+                }
+
+                stage3CacheRef.current.set(stage3CacheKey, growthAnalysis);
+                delete autoHealAttemptedRef.current[rid];
 
                 setResults((prev) => {
                   const cur = prev[rid];
-                  if (!cur) return prev;
+                  if (!cur || stage3EpochMapRef.current[rid] !== stage3Slot.epoch) return prev;
                   const next = {
                     ...prev,
                     [rid]: {
@@ -1822,9 +2001,16 @@ export default function App() {
                   return next;
                 });
               } catch (err) {
+                if (
+                  stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
+                  serverRef.current !== server
+                ) {
+                  // Superseded by a newer Stage 3 run (e.g. user adopted a different JUST snap layer)
+                  return;
+                }
                 if ((err as Error)?.name === 'AbortError') {
                   setResults((prev) =>
-                    prev[rid]
+                    prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
                       ? {
                           ...prev,
                           [rid]: {
@@ -1838,7 +2024,7 @@ export default function App() {
                   return;
                 }
                 setResults((prev) =>
-                  prev[rid]
+                  prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
                     ? {
                         ...prev,
                         [rid]: {
@@ -1850,6 +2036,7 @@ export default function App() {
                     : prev
                 );
               } finally {
+                stage3Slot.cleanup();
                 stage3DoneCount++;
                 setBatchProgress((p) => ({
                   ...p,
@@ -1874,24 +2061,94 @@ export default function App() {
         }
       }
     },
-    [catalog, box, hasUserBox, manifest, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults, scheduleGhPush, workerSetting]
+    [catalog, box, hasUserBox, manifest, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, beginStage3Slot, persistResults, scheduleGhPush, workerSetting]
   );
 
-  // Run Stage 3 on a single already-solved rule (e.g. from older IndexedDB cache or manual refresh in modal)
+  // Run Stage 3 on a single already-solved rule (automatically on JUST snap-layer switch, auto-heal, or manual refresh)
   const runStage3ForRule = useCallback(
-    async (rid: RuleId) => {
-      if (!catalog || !box || !hasUserBox) return;
+    async (
+      rid: RuleId,
+      overrideJustSnapCount?: number,
+      options?: { useCache?: boolean; force?: boolean }
+    ) => {
+      const cat = catalogRef.current;
+      const curBox = boxRef.current;
+      if (!cat || !curBox || !hasUserBoxRef.current) return;
       const curRes = resultsRef.current[rid];
       const cfg = ruleSettingsRef.current[rid];
       if (
         !curRes ||
         curRes.status !== 'done' ||
         !curRes.hits?.[0] ||
-        cfg.scope === 'theoretical' ||
-        curRes.growthStatus === 'running'
+        !cfg ||
+        cfg.scope === 'theoretical'
       ) {
         return;
       }
+
+      const targetServer = serverRef.current;
+      const targetJustSnapCount =
+        curRes.mission === 'just'
+          ? overrideJustSnapCount ?? getActiveJustSnapCount(curRes)
+          : undefined;
+
+      // If Stage 3 is already running for this exact same JUST snap layer and not forced, keep it running
+      if (
+        !options?.force &&
+        curRes.growthStatus === 'running' &&
+        stage3AbortMapRef.current[rid] &&
+        stage3TargetSnapMapRef.current[rid] === targetJustSnapCount
+      ) {
+        return;
+      }
+
+      const curRuleHash = ruleHashesRef.current[rid] ?? curRes.inputHash;
+      const boxSeq = boxMutationSeqRef.current;
+      const buildCacheKey = (snapCnt: number | undefined) =>
+        `${targetServer}|${rid}|${curRes.computedAt}|${curRuleHash}|b${boxSeq}|${snapCnt ?? 'single'}`;
+
+      // Seed in-memory cache with the current valid analysis before switching away (e.g. after reload)
+      if (
+        curRes.growthStatus === 'done' &&
+        curRes.growthAnalysis &&
+        curRes.inputHash === curRuleHash
+      ) {
+        const prevSnap =
+          curRes.mission === 'just' ? curRes.growthAnalysis.justSnapCount : undefined;
+        stage3CacheRef.current.set(buildCacheKey(prevSnap), curRes.growthAnalysis);
+      }
+
+      const targetCacheKey = buildCacheKey(targetJustSnapCount);
+
+      if (options?.useCache && !options?.force) {
+        const cached = stage3CacheRef.current.get(targetCacheKey);
+        if (cached) {
+          stage3AbortMapRef.current[rid]?.abort();
+          delete stage3AbortMapRef.current[rid];
+          delete stage3TargetSnapMapRef.current[rid];
+          stage3EpochMapRef.current[rid] = (stage3EpochMapRef.current[rid] ?? 0) + 1;
+
+          const latest = resultsRef.current[rid];
+          if (latest && latest.computedAt === curRes.computedAt) {
+            const next = {
+              ...resultsRef.current,
+              [rid]: {
+                ...latest,
+                growthStatus: 'done' as const,
+                growthStageText: undefined,
+                growthAnalysis: cached,
+              },
+            };
+            resultsRef.current = next;
+            setResults(next);
+            persistResults(targetServer, next);
+            ghMutationSeqRef.current += 1;
+            scheduleGhPush(1200);
+          }
+          return;
+        }
+      }
+
       const paretoEntries = (curRes.sweepEntries ?? []).filter((e) => e.pareto);
       const topHit = curRes.hits[0];
       const paretoInput: SweepDeckEntry[] =
@@ -1903,6 +2160,9 @@ export default function App() {
                 label: '기준 1위',
                 sources: ['기준 1위'],
                 kind: 'base',
+                ...(targetJustSnapCount !== undefined
+                  ? { justSnapCount: targetJustSnapCount }
+                  : {}),
                 members: [...topHit.members],
                 snaps: [...topHit.snaps],
                 power: topHit.power,
@@ -1917,46 +2177,95 @@ export default function App() {
               },
             ];
 
-      setResults((prev) =>
-        prev[rid]
-          ? {
-              ...prev,
-              [rid]: {
-                ...prev[rid]!,
-                growthStatus: 'running',
-                growthStageText: '3단계 잠재력 분석 준비 중…',
-              },
-            }
-          : prev
-      );
+      const refBaseEntry =
+        curRes.sweepEntries?.find((e) => e.kind === 'zero-base') ??
+        curRes.sweepEntries?.find((e) => e.kind === 'base');
+      const anchorBaseRef = refBaseEntry
+        ? {
+            score: refBaseEntry.score,
+            floor4: refBaseEntry.rankScores?.[3] ?? curRes.rankCutoffs?.score4to1 ?? 0,
+          }
+        : undefined;
+
+      const stage3Slot = beginStage3Slot(rid, targetJustSnapCount);
+      const startComputedAt = curRes.computedAt;
+      const layerChanged =
+        curRes.mission === 'just' &&
+        targetJustSnapCount !== undefined &&
+        curRes.growthAnalysis?.justSnapCount !== targetJustSnapCount;
+      const startStageText =
+        targetJustSnapCount !== undefined
+          ? `${targetJustSnapCount}장 기준 3단계 잠재력 분석 준비 중…`
+          : '3단계 잠재력 분석 준비 중…';
+
+      {
+        const latest = resultsRef.current[rid];
+        if (latest) {
+          const next = {
+            ...resultsRef.current,
+            [rid]: {
+              ...latest,
+              growthStatus: 'running' as const,
+              growthStageText: startStageText,
+              ...(layerChanged ? { growthAnalysis: undefined } : {}),
+            },
+          };
+          resultsRef.current = next;
+          setResults(next);
+        }
+      }
 
       try {
         const growthAnalysis = await arenaEnginePool.solveRuleGrowth(
-          catalog,
+          cat,
           {
             ruleId: rid,
             bandId: curRes.bandId,
             mission: curRes.mission,
             musicType: curRes.musicType,
             regulationId: activeArena?.regulationIdsByBand[curRes.bandId] ?? null,
-            server,
+            server: targetServer,
             settings: cfg,
-            box,
+            box: curBox,
           },
           paretoInput,
           {
             onStage: (growthStageText) => {
+              if (
+                stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
+                serverRef.current !== targetServer
+              ) {
+                return;
+              }
+              const formatted =
+                targetJustSnapCount !== undefined
+                  ? `${targetJustSnapCount}장 · ${growthStageText}`
+                  : growthStageText;
               setResults((prev) =>
-                prev[rid] ? { ...prev, [rid]: { ...prev[rid]!, growthStageText } } : prev
+                prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
+                  ? { ...prev, [rid]: { ...prev[rid]!, growthStageText: formatted } }
+                  : prev
               );
             },
           },
-          undefined,
-          160
+          stage3Slot.ac.signal,
+          160,
+          {
+            targetJustSnapCount,
+            anchorBaseRef,
+          }
         );
 
+        if (
+          stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
+          serverRef.current !== targetServer
+        ) {
+          return;
+        }
+
+        stage3CacheRef.current.set(targetCacheKey, growthAnalysis);
         const latestCur = resultsRef.current[rid];
-        if (latestCur) {
+        if (latestCur && latestCur.computedAt === startComputedAt) {
           const next = {
             ...resultsRef.current,
             [rid]: {
@@ -1968,31 +2277,86 @@ export default function App() {
           };
           resultsRef.current = next;
           setResults(next);
-          persistResults(serverRef.current, next);
+          persistResults(targetServer, next);
           ghMutationSeqRef.current += 1;
           scheduleGhPush(1200);
         }
       } catch (err) {
-        console.warn('[runStage3ForRule] failed:', err);
-        setResults((prev) =>
-          prev[rid]
-            ? {
-                ...prev,
-                [rid]: {
-                  ...prev[rid]!,
-                  growthStatus: prev[rid]!.growthAnalysis ? 'done' : 'error',
-                  growthStageText: undefined,
-                },
-              }
-            : prev
-        );
+        if (
+          stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
+          serverRef.current !== targetServer
+        ) {
+          return;
+        }
+        const isAbort = (err as Error)?.name === 'AbortError';
+        if (!isAbort) {
+          console.warn('[runStage3ForRule] failed:', err);
+        }
+        setResults((prev) => {
+          const latest = prev[rid];
+          if (!latest || stage3EpochMapRef.current[rid] !== stage3Slot.epoch) return prev;
+          const next = {
+            ...prev,
+            [rid]: {
+              ...latest,
+              growthStatus: latest.growthAnalysis
+                ? ('done' as const)
+                : isAbort
+                ? ('idle' as const)
+                : ('error' as const),
+              growthStageText: undefined,
+            },
+          };
+          resultsRef.current = next;
+          return next;
+        });
+      } finally {
+        stage3Slot.cleanup();
       }
     },
-    [catalog, box, hasUserBox, activeArena, server, persistResults, scheduleGhPush]
+    [activeArena, beginStage3Slot, persistResults, scheduleGhPush]
   );
+
+  // Auto-run Stage 3 whenever a completed layered JUST rule's Stage 3 analysis is missing or mismatched
+  // with the currently adopted main deck's JUST snap count (e.g. after reload or cloud sync).
+  useEffect(() => {
+    if (!catalog || !box || !hasUserBox || batchRunning) return;
+    for (const bandId of BAND_IDS) {
+      const rid = makeRuleId(bandId, 'just');
+      const res = results[rid];
+      const cfg = ruleSettings[rid];
+      if (
+        !res ||
+        !cfg ||
+        cfg.scope === 'theoretical' ||
+        res.status !== 'done' ||
+        !res.hits?.length ||
+        res.sweepStatus === 'running' ||
+        res.growthStatus === 'running' ||
+        res.growthStatus === 'error'
+      ) {
+        continue;
+      }
+      const hasLayeredJust = Boolean(res.sweepEntries?.some((e) => e.justSnapCount !== undefined));
+      if (!hasLayeredJust) continue;
+      const expectedSnap = getActiveJustSnapCount(res);
+      if (expectedSnap === undefined) continue;
+      if (
+        res.growthStatus !== 'done' ||
+        !res.growthAnalysis ||
+        res.growthAnalysis.justSnapCount !== expectedSnap
+      ) {
+        const healKey = `${res.computedAt}:${expectedSnap}`;
+        if (autoHealAttemptedRef.current[rid] === healKey) continue;
+        autoHealAttemptedRef.current[rid] = healKey;
+        void runStage3ForRule(rid, expectedSnap, { useCache: true });
+      }
+    }
+  }, [catalog, box, hasUserBox, batchRunning, results, ruleSettings, runStage3ForRule]);
 
   const handleStopBatch = () => {
     batchAbortRef.current?.abort();
+    abortAllStage3(false);
     arenaEnginePool.cancelAll();
   };
 
@@ -2061,6 +2425,40 @@ export default function App() {
     scheduleGhPush(1500);
   };
 
+  const syncStage3AfterSelectionChange = useCallback(
+    (rid: RuleId) => {
+      const cur = resultsRef.current[rid];
+      const cfg = ruleSettingsRef.current[rid];
+      if (
+        !cur ||
+        !cfg ||
+        !hasUserBoxRef.current ||
+        cfg.scope === 'theoretical' ||
+        cur.status !== 'done' ||
+        !cur.hits?.length ||
+        cur.sweepStatus === 'running'
+      ) {
+        return;
+      }
+      if (cur.mission !== 'just') return;
+      const nextSnapCount = getActiveJustSnapCount(cur);
+      if (nextSnapCount === undefined) return;
+      const curAnalysisMatches =
+        cur.growthStatus === 'done' &&
+        Boolean(cur.growthAnalysis) &&
+        cur.growthAnalysis?.justSnapCount === nextSnapCount;
+      const alreadyRunningSameLayer =
+        cur.growthStatus === 'running' &&
+        Boolean(stage3AbortMapRef.current[rid]) &&
+        stage3TargetSnapMapRef.current[rid] === nextSnapCount;
+      if (!curAnalysisMatches && !alreadyRunningSameLayer) {
+        delete autoHealAttemptedRef.current[rid];
+        void runStage3ForRule(rid, nextSnapCount, { useCache: true });
+      }
+    },
+    [runStage3ForRule]
+  );
+
   const handleAdoptParetoDeck = useCallback(
     (rid: RuleId, entry: SweepDeckEntry) => {
       const cur = resultsRef.current[rid];
@@ -2094,8 +2492,9 @@ export default function App() {
       setResults(next);
       persistResults(targetServer, next);
       scheduleGhPush(1500);
+      syncStage3AfterSelectionChange(rid);
     },
-    [persistResults, scheduleGhPush]
+    [persistResults, scheduleGhPush, syncStage3AfterSelectionChange]
   );
 
   const handleRevertToBase = useCallback(
@@ -2120,8 +2519,9 @@ export default function App() {
       setResults(next);
       persistResults(targetServer, next);
       scheduleGhPush(1500);
+      syncStage3AfterSelectionChange(rid);
     },
-    [persistResults, scheduleGhPush]
+    [persistResults, scheduleGhPush, syncStage3AfterSelectionChange]
   );
 
   const acknowledgeDiff = (rid: RuleId) => {
@@ -2504,7 +2904,10 @@ export default function App() {
                       const isRunning = res?.status === 'running' || res?.status === 'queued';
                       const isSweeping = res?.sweepStatus === 'running';
                       const paretoAll = (res?.sweepEntries ?? []).filter((e) => e.pareto);
-                      const paretoAlts = paretoAll.filter((e) => e.kind !== 'base');
+                      const zeroBaseEntry =
+                        res?.sweepEntries?.find((e) => e.kind === 'zero-base') ?? null;
+                      const paretoLayers = paretoAll.filter((e) => e.kind !== 'zero-base');
+                      const paretoAlts = paretoLayers.filter((e) => e.kind !== 'base');
                       const maxGekisoAlt = paretoAlts.length
                         ? paretoAlts[paretoAlts.length - 1]
                         : null;
@@ -2512,9 +2915,13 @@ export default function App() {
                       const activeSweepEntry = activeSel
                         ? res?.sweepEntries?.find((e) => e.id === activeSel.deckId) ?? null
                         : null;
-                      const activeParetoIdx = activeSel
-                        ? paretoAll.findIndex((e) => e.id === activeSel.deckId)
-                        : -1;
+                      const activeIsZeroBase = Boolean(
+                        activeSel && zeroBaseEntry && activeSel.deckId === zeroBaseEntry.id
+                      );
+                      const activeParetoIdx =
+                        activeSel && !activeIsZeroBase
+                          ? paretoLayers.findIndex((e) => e.id === activeSel.deckId)
+                          : -1;
                       const hasUnreadDiff = Boolean(res?.diff?.changed && !res.diff.acknowledged);
                       const needsReview = Boolean(res?.selectionResolution?.needsReview);
                       const hasCardAlert = hasUnreadDiff || needsReview;
@@ -2553,10 +2960,19 @@ export default function App() {
                                 : cnt + 1;
                             }, 0)
                           : 0;
+                      const activeJustSnapForGrowth =
+                        m.key === 'just' &&
+                        res?.sweepEntries?.some((e) => e.justSnapCount !== undefined)
+                          ? getActiveJustSnapCount(res)
+                          : undefined;
+                      const growthMatchesActiveLayer =
+                        activeJustSnapForGrowth === undefined ||
+                        res?.growthAnalysis?.justSnapCount === activeJustSnapForGrowth;
                       const externalPotentialCount =
                         hasUserBox &&
                         cfg.scope !== 'theoretical' &&
                         res?.growthAnalysis &&
+                        growthMatchesActiveLayer &&
                         displayMembers?.length
                           ? (() => {
                               const activeSet = new Set(displayMembers);
@@ -2580,24 +2996,57 @@ export default function App() {
 
                       const effBox =
                         cfg.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
-                      const justSummary =
-                        m.key === 'just' && cfg.justWindowMode !== 'off'
-                          ? resolveJustWindow(catalog, bandId, cfg, effBox.snaps)
+                      const liveJustTiers =
+                        m.key === 'just'
+                          ? getSteadyJustSnapTiers(catalog, bandId, effBox.snaps, cfg)
+                          : [];
+                      const activeJustTier =
+                        m.key === 'just'
+                          ? (() => {
+                              const sc =
+                                activeSweepEntry?.justSnapCount ??
+                                activeSel?.snapshot.justSnapCount ??
+                                activeSel?.intent.justSnapCount ??
+                                res?.justSnapTiers?.[0]?.snapCount ??
+                                liveJustTiers[0]?.snapCount;
+                              const pct =
+                                activeSweepEntry?.justWindowPercent ??
+                                activeSel?.snapshot.justWindowPercent;
+                              const ms =
+                                activeSweepEntry?.justWindowMs ?? activeSel?.snapshot.justWindowMs;
+                              if (sc !== undefined && pct !== undefined && ms !== undefined) {
+                                return { snapCount: sc, percent: pct, minimumMs: ms };
+                              }
+                              return (
+                                res?.justSnapTiers?.find((t) => t.snapCount === sc) ??
+                                liveJustTiers.find((t) => t.snapCount === sc) ??
+                                res?.justSnapTiers?.[0] ??
+                                liveJustTiers[0] ??
+                                null
+                              );
+                            })()
                           : null;
+                      const justParetoLayerCounts =
+                        m.key === 'just'
+                          ? [
+                              ...new Set(
+                                paretoLayers
+                                  .map((e) => e.justSnapCount)
+                                  .filter((x): x is number => x !== undefined)
+                              ),
+                            ].sort((a, b) => a - b)
+                          : [];
 
                       // Build compact active-settings chips
                       const chips: { text: string; accent?: boolean }[] = [];
-                      if (justSummary && justSummary.percent > 0) {
+                      if (activeJustTier) {
                         chips.push({
-                          text:
-                            cfg.justWindowUnit === 'snaps'
-                              ? `JUST 스냅 ${cfg.justWindowSnapCount}장 (+${justSummary.percent}%)`
-                              : `JUST +${justSummary.percent}%`,
+                          text: `JUST ${activeJustTier.snapCount}장 (${formatJustTierWindow(
+                            activeJustTier.percent,
+                            activeJustTier.minimumMs
+                          )})`,
                           accent: true,
                         });
-                      }
-                      if (m.key === 'combo' && cfg.minComboBonus > 1) {
-                        chips.push({ text: `COMBO ×${cfg.minComboBonus}`, accent: true });
                       }
                       if (m.key === 'just' && cfg.minMissionMembers[2] > 0) {
                         chips.push({ text: `JUST ≥ ${cfg.minMissionMembers[2]}명`, accent: true });
@@ -2812,34 +3261,43 @@ export default function App() {
                                 ) : activeSel ? (
                                   <div className="sweep-strip sweep-strip--adopted">
                                     <span className="tabular sweep-strip__text">
-                                      파레토{' '}
-                                      <strong>
-                                        {activeParetoIdx >= 0
-                                          ? `#${activeParetoIdx + 1}/${paretoAll.length}`
-                                          : '채택'}
-                                      </strong>
+                                      {activeIsZeroBase ? (
+                                        <strong>0장 기준 채택</strong>
+                                      ) : (
+                                        <>
+                                          파레토{' '}
+                                          <strong>
+                                            {activeParetoIdx >= 0
+                                              ? `#${activeParetoIdx + 1}/${paretoLayers.length}`
+                                              : '채택'}
+                                          </strong>
+                                        </>
+                                      )}
                                       {topHit && (
                                         <span style={{ color: 'var(--text-dim)', marginLeft: 6 }}>
-                                          · 1위 {fmtNum(topHit.score?.mean ?? topHit.key)}
+                                          · {zeroBaseEntry ? '1장 1위' : '1위'}{' '}
+                                          {fmtNum(topHit.score?.mean ?? topHit.key)}
                                         </span>
                                       )}
                                     </span>
                                     <button
                                       type="button"
                                       className="btn btn--xs"
-                                      title="기준 1위 덱으로 복귀"
+                                      title={zeroBaseEntry ? '1장 기준 1위 덱으로 복귀' : '기준 1위 덱으로 복귀'}
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         handleRevertToBase(rid);
                                       }}
                                     >
-                                      <RotateCcw size={10} /> 1위로
+                                      <RotateCcw size={10} /> {zeroBaseEntry ? '1장 1위로' : '1위로'}
                                     </button>
                                   </div>
                                 ) : maxGekisoAlt ? (
                                   <div className="sweep-strip">
                                     <span className="badge badge--info">
-                                      격주 대안 +{paretoAlts.length}
+                                      {justParetoLayerCounts.length > 1
+                                        ? `${justParetoLayerCounts[0]}~${justParetoLayerCounts[justParetoLayerCounts.length - 1]}장 +${paretoAlts.length}`
+                                        : `격주 대안 +${paretoAlts.length}`}
                                     </span>
                                     <span className="tabular sweep-strip__text">
                                       최대 {m.label} {fmtSectionMetric(m.key, maxGekisoAlt.sectionMetric)}{' '}
@@ -2993,7 +3451,9 @@ export default function App() {
           onAdoptDeck={(entry) => handleAdoptParetoDeck(detailRuleId, entry)}
           onRevertToBase={() => handleRevertToBase(detailRuleId)}
           onFullGrowthMember={handleFullGrowthMember}
-          onRunStage3={() => runStage3ForRule(detailRuleId)}
+          onRunStage3={(targetJustSnapCount) =>
+            runStage3ForRule(detailRuleId, targetJustSnapCount, { force: true })
+          }
           onOpenSettings={() => {
             const r = results[detailRuleId]!;
             setDetailRuleId(null);

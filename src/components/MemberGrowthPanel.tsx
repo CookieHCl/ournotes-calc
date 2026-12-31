@@ -104,12 +104,16 @@ interface MemberGrowthPanelProps {
   adoptedId: string | null;
   dominatorIds: string[];
   previousDeckId: string | null;
+  activeJustSnapCount?: number;
+  anchorSnapCount?: number;
+  baseScoreForLoss?: number;
+  zeroBaseEntry?: SweepDeckEntry | null;
   paretoXMode: 'loss' | 'score';
   onParetoXModeChange: (m: 'loss' | 'score') => void;
   showCeiling: boolean;
   onShowCeilingChange: (v: boolean) => void;
   onAdoptDeck: (entry: SweepDeckEntry) => void;
-  onRunStage3: () => void;
+  onRunStage3: (targetJustSnapCount?: number) => void;
   onFullGrowthMember: (
     cardId: number,
     bandId: BandId,
@@ -132,6 +136,10 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
   adoptedId,
   dominatorIds,
   previousDeckId,
+  activeJustSnapCount,
+  anchorSnapCount,
+  baseScoreForLoss,
+  zeroBaseEntry = null,
   paretoXMode,
   onParetoXModeChange,
   showCeiling,
@@ -227,7 +235,22 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
     };
   }, []);
 
-  const growthAnalysis = result.growthAnalysis;
+  const hasLayeredJust =
+    mission === 'just' && sweepEntries.some((e) => e.justSnapCount !== undefined);
+  const targetSnapCount = hasLayeredJust ? activeJustSnapCount ?? anchorSnapCount : undefined;
+
+  useEffect(() => {
+    setHoveredSweepId(null);
+    setSelectedSweepId(null);
+  }, [targetSnapCount]);
+
+  const rawGrowthAnalysis = result.growthAnalysis;
+  const growthAnalysis =
+    !hasLayeredJust ||
+    targetSnapCount === undefined ||
+    rawGrowthAnalysis?.justSnapCount === targetSnapCount
+      ? rawGrowthAnalysis
+      : undefined;
 
   const cachedMainImpact: DeckPrecomputedGrowth | null = useMemo(() => {
     if (appliedCount > 0 || !growthAnalysis) return null;
@@ -669,7 +692,13 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
   const stage3Running = result.growthStatus === 'running';
   const stage3Done = result.growthStatus === 'done' && Boolean(growthAnalysis);
   const rankCutoffs = useMemo(() => resolveRuleRankCutoffs(result), [result]);
-  const showCompareWorkspace = sweepEntries.length > 0 && (stage3Done || stage3Running);
+
+  const chartSweepEntries = useMemo(() => {
+    if (!hasLayeredJust || targetSnapCount === undefined) return sweepEntries;
+    const filtered = sweepEntries.filter((e) => e.justSnapCount === targetSnapCount);
+    return filtered.length > 0 ? filtered : sweepEntries;
+  }, [hasLayeredJust, targetSnapCount, sweepEntries]);
+  const showCompareWorkspace = chartSweepEntries.length > 0 && (stage3Done || stage3Running);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -704,20 +733,23 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
               <div className="settings-section__title">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <LineChart size={15} color="#fb7185" />
-                  <span>육성 시 파레토 변화 비교</span>
+                  <span>
+                    육성 시 파레토 변화 비교
+                    {targetSnapCount !== undefined ? ` (${targetSnapCount}장 기준)` : ''}
+                  </span>
                   <span className="rule-chip">각성 제외 · ◆(개선) / □(전원 풀육성) 호버로 수치 확인</span>
                 </span>
                 <span className="growth-panel__ctx">
                   <span className="attr-mini-dot" style={{ background: musicTypeMeta.color }} />
                   <span>
-                    {bandName} · <strong style={{ color: missionMeta.color }}>{missionMeta.label}</strong> ·{' '}
-                    {musicTypeMeta.short}
+                    {bandName} · <strong style={{ color: missionMeta.color }}>{missionMeta.label}</strong>
+                    {targetSnapCount !== undefined ? ` ${targetSnapCount}장` : ''} · {musicTypeMeta.short}
                   </span>
                 </span>
               </div>
 
               <ParetoChart
-                entries={sweepEntries}
+                entries={chartSweepEntries}
                 mission={mission}
                 missionLabel={missionMeta.label}
                 missionColor={missionMeta.color}
@@ -732,6 +764,11 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
                 onShowCeilingChange={onShowCeilingChange}
                 ceilingPoints={growthAnalysis?.virtualCeiling}
                 rankCutoffs={rankCutoffs}
+                anchorSnapCount={anchorSnapCount}
+                baseScoreForLoss={baseScoreForLoss}
+                referenceBaseEntry={
+                  targetSnapCount !== undefined && targetSnapCount > 0 ? zeroBaseEntry : null
+                }
                 overlayPreview={overlayPreview}
                 onClearOverlay={() => {
                   setUserClearedSelection(true);
@@ -951,9 +988,14 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
                   <button
                     type="button"
                     className={`btn btn--xs ${stage3Done ? '' : 'btn--primary'}`}
-                    onClick={onRunStage3}
+                    onClick={() => onRunStage3(targetSnapCount)}
                   >
-                    <RefreshCw size={11} /> {stage3Done ? '3단계 재분석' : '3단계 지금 분석'}
+                    <RefreshCw size={11} />{' '}
+                    {stage3Done
+                      ? targetSnapCount !== undefined
+                        ? `${targetSnapCount}장 3단계 재분석`
+                        : '3단계 재분석'
+                      : '3단계 지금 분석'}
                   </button>
                 )}
               </div>

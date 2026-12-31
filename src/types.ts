@@ -330,11 +330,21 @@ export interface GekisoRankCutoffs {
   score4to1: number;
 }
 
+export interface JustSnapTierInfo {
+  snapCount: number; // 0 (fallback when 0 steady snaps owned or noSnaps) or 1..5
+  percent: number; // e.g. 0, 300, 600, 800
+  minimumMs: number; // e.g. 2, 8, 14, 18
+}
+
 export interface SweepDeckEntry {
   id: string;
   label: string;
   sources: string[];
-  kind: 'base' | 'count' | 'luck-gp' | 'sections' | 'candidates';
+  kind: 'base' | 'zero-base' | 'snap-base' | 'count' | 'luck-gp' | 'sections' | 'candidates';
+  /** JUST steady snap-count layer metadata (present on JUST rules) */
+  justSnapCount?: number;
+  justWindowPercent?: number;
+  justWindowMs?: number;
   /** Structured intent metadata from the highest-priority merged source */
   intentCount?: number;
   intentLuckGP?: { g: number; p: number };
@@ -366,7 +376,8 @@ export interface SweepDeckEntry {
 }
 
 export interface DeckSelectionIntent {
-  kind: 'count' | 'luck-gp' | 'sections' | 'candidates';
+  kind: 'snap-base' | 'count' | 'luck-gp' | 'sections' | 'candidates';
+  justSnapCount?: number;
   targetCount?: number;
   targetLuckGP?: { g: number; p: number };
   /** Actual scoreLossPercent accepted at adoption time (used for sections ceiling & drift check) */
@@ -397,11 +408,14 @@ export interface DeckSelectionResolution {
 }
 
 export interface DeckSelection {
-  deckId: string; // deckCanonicalId(members, snaps)
+  deckId: string; // anchor: deckCanonicalId(members, snaps); JUST n>anchor: s{n}:{canonId}
   label: string;
-  kind: 'count' | 'luck-gp' | 'sections' | 'candidates';
+  kind: 'snap-base' | 'count' | 'luck-gp' | 'sections' | 'candidates';
   intent: DeckSelectionIntent;
   snapshot: DeckSnapshot & {
+    justSnapCount?: number;
+    justWindowPercent?: number;
+    justWindowMs?: number;
     sectionMetric?: number;
     sectionMetrics?: [number, number, number];
     scoreLossPercent?: number;
@@ -477,6 +491,8 @@ export interface DeckPrecomputedGrowth {
 }
 
 export interface RuleGrowthAnalysis {
+  /** JUST snap-count layer this Stage-3 analysis was evaluated under (undefined for non-JUST / legacy) */
+  justSnapCount?: number;
   perParetoDeck: Record<string, DeckPrecomputedGrowth>;
   virtualCeiling: ParetoFrontierPoint[];
   potentialMembers: PotentialMemberAnalysis[];
@@ -500,6 +516,8 @@ export interface RuleResult {
   hits: EngineHit[];
   battleRows?: BattleRow[];
   appliedJustWindowMs?: number;
+  /** Steady JUST snap-count tiers explored for this rule (1장..N장, or 0장 fallback) */
+  justSnapTiers?: JustSnapTierInfo[];
   baseSectionMetric?: number;
   baseSectionMetrics?: [number, number, number];
   sweepStatus?: 'idle' | 'running' | 'done' | 'error';

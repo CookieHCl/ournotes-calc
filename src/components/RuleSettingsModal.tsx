@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Copy, RotateCcw, Sparkles, X } from 'lucide-react';
+import { Copy, RotateCcw, X } from 'lucide-react';
 import { buildTheoreticalBox, getBandExpertSongs, haneokaAssetUrl, pickLocalized } from '../haneoka/api';
 import { createDefaultRuleSettings, getDefaultSweepMaxLossPercent, normalizeSweepMaxLossPercent } from '../haneoka/defaults';
 import { clampRuleMissionSettings, computeRuleMissionCaps } from '../haneoka/gekisoSweep';
-import { resolveJustWindow } from '../haneoka/justSnaps';
+import { getSteadyJustSnapTiers } from '../haneoka/justSnaps';
 import type {
   BandId,
   HaneokaCatalog,
@@ -119,10 +119,23 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
     [effectiveBox.snaps, catalog.snapshots]
   );
 
-  const resolvedJust = useMemo(
-    () => resolveJustWindow(catalog, bandId, draft, effectiveBox.snaps),
-    [catalog, bandId, draft, effectiveBox.snaps]
+  const steadyJustTiers = useMemo(
+    () =>
+      mission === 'just'
+        ? getSteadyJustSnapTiers(catalog, bandId, effectiveBox.snaps, draft)
+        : [],
+    [catalog, bandId, mission, effectiveBox.snaps, draft]
   );
+
+  const justTierRangeText = useMemo(() => {
+    if (mission !== 'just' || steadyJustTiers.length === 0) return '';
+    const first = steadyJustTiers[0];
+    const last = steadyJustTiers[steadyJustTiers.length - 1];
+    if (first.snapCount === 0) return '상시 JUST 스냅 없음 (0장 폴백)';
+    return first.snapCount === last.snapCount
+      ? `상시 JUST 스냅 ${first.snapCount}장 고정`
+      : `상시 JUST 스냅 ${first.snapCount}~${last.snapCount}장 자동 파레토`;
+  }, [mission, steadyJustTiers]);
 
   const update = (patch: Partial<RuleSettings>) => setDraft((prev) => ({ ...prev, ...patch }));
 
@@ -155,8 +168,6 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
     });
     onSave(clamped, runNow);
   };
-
-  const maxSelectableJustSnaps = Math.min(5, resolvedJust.eligibleSnaps.length);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -192,6 +203,8 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
           >
             <span>
               <strong>패시브 고정:</strong> {bandName} EXPERT 전곡 ({songCount}곡) · 다곡 공용 덱 · 총점 최대화 (전구간 1위 기준) · All Perfect · 자동 샘플링 · 타임아웃 없음
+              {justTierRangeText ? ` · ${justTierRangeText}` : ''}
+              {mission === 'combo' ? ' · 시작 COMBO BONUS 제한 없음' : ''}
             </span>
             <span className="badge badge--muted">기본 고정</span>
           </div>
@@ -219,7 +232,9 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
                   <div style={{ fontSize: 11.5, color: 'var(--text-dim)', lineHeight: 1.45 }}>
                     {mission === 'luck'
                       ? '1단계 최고점 덱 계산 직후 ① B안 (게이지+pt) 스윕(11003 제외) ② 다목적 후보(arenaCandidates) ③ 아래 최대 손실에서 실제 손실 바로 아래로 자동 점프(tighterLossProof)하는 구간최적 탐색을 병합해 파레토 최적 덱을 자동 생성합니다. (4→1 역전 불가 덱은 파레토 제외)'
-                      : `1단계 최고점 덱 계산 직후 ① ${missionMeta.label} 인원 +1명~최대명수 스윕 ② 다목적 후보(arenaCandidates) ③ 아래 최대 손실에서 실제 손실 바로 아래로 자동 점프(tighterLossProof)하는 구간최적 탐색을 병합해 파레토 최적 덱을 자동 생성합니다. (4→1 역전 불가 덱은 파레토 제외)`}
+                      : mission === 'just'
+                          ? '0장(JUST +0% · ±2ms) 최고점 1위 덱을 별도 기준점으로 삼아 절대선(3→2·2→1·3→1·4→1)을 계산하고, 상시(풀돌 Rank 5) JUST 스냅 1장~보유 최대장수 각각에 대해 ① JUST 인원 스윕 ② 다목적 후보(arenaCandidates) ③ 구간최적(tighterLossProof)을 자동 탐색해 장수별 파레토를 생성합니다. (0장 1위 대비 4→1 역전 불가 덱은 파레토 제외)'
+                          : `1단계 최고점 덱 계산 직후 ① ${missionMeta.label} 인원 +1명~최대명수 스윕 ② 다목적 후보(arenaCandidates) ③ 아래 최대 손실에서 실제 손실 바로 아래로 자동 점프(tighterLossProof)하는 구간최적 탐색을 병합해 파레토 최적 덱을 자동 생성합니다. (4→1 역전 불가 덱은 파레토 제외)`}
                   </div>
                   <div className="field">
                     <span className="field-label">
@@ -244,244 +259,16 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
             </div>
           </div>
 
-          {/* 2. JUST Window (with signature Snap-Count UX!) */}
-          {mission === 'just' && (
-            <div className="settings-section">
-              <div className="settings-section__title">
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Sparkles size={14} color="#f59e0b" /> 2. JUST 판정 범위 조건
-                </span>
-                <span className="badge badge--changed">스냅 수 자동 환산 지원</span>
-              </div>
-
-              <div className="field-grid">
-                <div className="field">
-                  <span className="field-label">적용 방식</span>
-                  <div className="seg-group">
-                    {(
-                      [
-                        ['off', '제한 없음'],
-                        ['partial', '일부 구간'],
-                        ['steady', '상시 유지'],
-                      ] as const
-                    ).map(([m, label]) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className={`seg-btn ${draft.justWindowMode === m ? 'seg-btn--active' : ''}`}
-                        onClick={() => {
-                          const patch: Partial<RuleSettings> = { justWindowMode: m };
-                          if (m !== 'off' && draft.justWindowUnit === 'snaps' && draft.justWindowSnapCount === 0) {
-                            patch.justWindowSnapCount = 1;
-                          } else if (m !== 'off' && draft.justWindowUnit === 'percent' && draft.justWindowPercent === 0) {
-                            patch.justWindowPercent = 100;
-                          } else if (m !== 'off' && draft.justWindowUnit === 'ms' && draft.justWindowMs === 0) {
-                            patch.justWindowMs = resolvedJust.baseMs * 2;
-                          }
-                          update(patch);
-                        }}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {draft.justWindowMode !== 'off' && (
-                  <div className="field">
-                    <span className="field-label">입력 단위</span>
-                    <div className="seg-group">
-                      {(
-                        [
-                          ['snaps', '판정 범위 스냅 수'],
-                          ['percent', '+% 직접 입력'],
-                          ['ms', '±ms 직접 입력'],
-                        ] as const
-                      ).map(([u, label]) => (
-                        <button
-                          key={u}
-                          type="button"
-                          className={`seg-btn ${draft.justWindowUnit === u ? 'seg-btn--active' : ''}`}
-                          onClick={() => update({ justWindowUnit: u })}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {draft.justWindowMode !== 'off' && draft.justWindowUnit === 'snaps' && (
-                <div className="snap-just-box">
-                  <div className="field-label">
-                    <span>
-                      판정 범위 스냅 수 ({draft.justWindowMode === 'steady' ? '상시 유지 = 풀돌 Rank 5 스냅만' : '보유 판정 스냅 전체'} 중 상위 N장 합산)
-                    </span>
-                    <span className="tabular" style={{ color: '#fcd34d' }}>
-                      사용 가능 {resolvedJust.eligibleSnaps.length}장 (전체 {resolvedJust.allJustSnapsCount}장 / 풀돌 {resolvedJust.steadyJustSnapsCount}장)
-                    </span>
-                  </div>
-
-                  <div className="snap-stepper">
-                    {[0, 1, 2, 3, 4, 5].map((cnt) => (
-                      <button
-                        key={cnt}
-                        type="button"
-                        disabled={cnt > maxSelectableJustSnaps}
-                        className={`snap-step-btn ${draft.justWindowSnapCount === cnt ? 'snap-step-btn--active' : ''}`}
-                        onClick={() => update({ justWindowSnapCount: cnt })}
-                      >
-                        {cnt === 0 ? '0장' : `${cnt}장`}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="snap-result-pill">
-                    <span>
-                      <strong>{bandName}</strong> 기준 환산 판정 범위
-                    </span>
-                    <span className="tabular" style={{ fontSize: 15, fontWeight: 800, color: '#fde68a' }}>
-                      +{resolvedJust.percent}%{' '}
-                      <span style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-dim)' }}>
-                        (±{(resolvedJust.minimumMs || resolvedJust.baseMs).toFixed(1)} ms)
-                      </span>
-                    </span>
-                  </div>
-
-                  {resolvedJust.selectedSnaps.length > 0 ? (
-                    <div className="snap-chip-list">
-                      {resolvedJust.selectedSnaps.map((s) => (
-                        <div className="snap-chip" key={s.key}>
-                          {s.image && <img src={haneokaAssetUrl(s.image)} alt="" />}
-                          <span>{s.name}</span>
-                          <strong className="tabular" style={{ color: '#fbbf24' }}>
-                            +{s.bonusPercent}%
-                          </strong>
-                          {s.hasBandBonus && <span className="badge badge--info">밴드보너스</span>}
-                          {s.isSteady ? (
-                            <span className="badge badge--ok">상시</span>
-                          ) : (
-                            <span className="badge badge--muted">R{s.rank} ({s.durationSec}s)</span>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                      {draft.justWindowSnapCount === 0
-                        ? '0장 선택됨 (판정 범위 제한 없음과 동일).'
-                        : draft.justWindowMode === 'steady'
-                        ? '보유 중인 풀돌(Rank 5) 판정 범위 스냅이 없습니다. 일부 구간 모드로 전환하거나 스냅을 육성해 주세요.'
-                        : '보유 중인 판정 범위 확대 스냅이 없습니다.'}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {draft.justWindowMode !== 'off' && draft.justWindowUnit === 'percent' && (
-                <div className="field">
-                  <span className="field-label">
-                    <span>최소 JUST 판정 범위 증가 (+%)</span>
-                    <span className="tabular" style={{ color: '#fcd34d' }}>
-                      ±{(resolvedJust.minimumMs || resolvedJust.baseMs).toFixed(2)} ms
-                    </span>
-                  </span>
-                  <input
-                    className="input tabular"
-                    type="number"
-                    min={0}
-                    step={100}
-                    value={draft.justWindowPercent}
-                    onChange={(e) => update({ justWindowPercent: Math.max(0, Number(e.target.value) || 0) })}
-                  />
-                </div>
-              )}
-
-              {draft.justWindowMode !== 'off' && draft.justWindowUnit === 'ms' && (
-                <div className="field">
-                  <span className="field-label">
-                    <span>최소 JUST 판정 범위 (±ms, 기본 ±{resolvedJust.baseMs}ms)</span>
-                    <span className="tabular" style={{ color: '#fcd34d' }}>
-                      +{resolvedJust.percent}%
-                    </span>
-                  </span>
-                  <input
-                    className="input tabular"
-                    type="number"
-                    min={0}
-                    step={0.5}
-                    value={draft.justWindowMs}
-                    onChange={(e) => update({ justWindowMs: Math.max(0, Number(e.target.value) || 0) })}
-                  />
-                </div>
-              )}
-
-              {draft.justWindowMode === 'partial' && (
-                <div className="field-grid">
-                  <div className="field">
-                    <span className="field-label">최소 노트 커버리지 (%)</span>
-                    <input
-                      className="input tabular"
-                      type="number"
-                      min={0}
-                      max={100}
-                      step={1}
-                      value={draft.justCoveragePercent}
-                      onChange={(e) => update({ justCoveragePercent: Math.max(0, Math.min(100, Number(e.target.value) || 0)) })}
-                    />
-                  </div>
-                  <div className="field">
-                    <span className="field-label">최소 총 지속시간 (초)</span>
-                    <input
-                      className="input tabular"
-                      type="number"
-                      min={0}
-                      step={0.1}
-                      value={draft.justDurationSeconds}
-                      onChange={(e) => update({ justDurationSeconds: Math.max(0, Number(e.target.value) || 0) })}
-                    />
-                  </div>
-                  <div className="field">
-                    <span className="field-label">최소 연속 지속시간 (초)</span>
-                    <input
-                      className="input tabular"
-                      type="number"
-                      min={0}
-                      step={0.1}
-                      value={draft.justContinuousSeconds}
-                      onChange={(e) => update({ justContinuousSeconds: Math.max(0, Number(e.target.value) || 0) })}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 3. Team Requirements (Mission-Specific Only + Real-Time Caps) */}
+          {/* 2. Team Requirements (Mission-Specific Only + Real-Time Caps) */}
           <div className="settings-section">
             <div className="settings-section__title">
-              <span>{mission === 'just' ? '3.' : '2.'} 팀 요구 조건</span>
+              <span>2. 팀 요구 조건</span>
               <span className="badge badge--info tabular">
                 {mission === 'luck'
                   ? `LUCK 가능 ${missionCaps.eligibleCharCount}명 · 최대 합산 ${missionCaps.luck?.maxCombinedGP ?? 0}명`
                   : `가능 캐릭 ${missionCaps.eligibleCharCount}명 · 최대 ${missionCaps.maxCount}명`}
               </span>
             </div>
-
-            {mission === 'combo' && (
-              <div className="field">
-                <span className="field-label">시작 COMBO BONUS 최소치 (×1 = 제한 없음)</span>
-                <input
-                  className="input tabular"
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={draft.minComboBonus}
-                  onChange={(e) => update({ minComboBonus: Math.max(1, Math.floor(Number(e.target.value) || 1)) })}
-                />
-              </div>
-            )}
 
             {(mission === 'just' || mission === 'combo') && (() => {
               const missionIdx = mission === 'combo' ? 0 : 2;
@@ -651,10 +438,10 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
             })()}
           </div>
 
-          {/* 4. Card Constraints */}
+          {/* 3. Card Constraints */}
           <div className="settings-section">
             <div className="settings-section__title">
-              <span>카드 제약 조건</span>
+              <span>3. 카드 제약 조건</span>
               <div className="seg-group">
                 <button
                   type="button"
@@ -912,10 +699,10 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
             )}
           </div>
 
-          {/* 6. Search Engine Options */}
+          {/* 4. Search Engine Options */}
           <div className="settings-section">
             <div className="settings-section__title">
-              <span>고급 검색 옵션</span>
+              <span>4. 고급 검색 옵션</span>
             </div>
             <div className="field-grid">
               <div className="field">

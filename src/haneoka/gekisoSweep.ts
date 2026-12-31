@@ -1052,14 +1052,19 @@ export function resolveRuleRankCutoffs(result: {
   sweepEntries?: SweepDeckEntry[];
 }): GekisoRankCutoffs | null {
   if (result.rankCutoffs) return result.rankCutoffs;
-  const base = result.sweepEntries?.find((e) => e.kind === 'base');
-  if (base?.rankScores) return computeBaseRankCutoffs(base.rankScores);
+  const ref =
+    result.sweepEntries?.find((e) => e.kind === 'zero-base') ??
+    result.sweepEntries?.find((e) => e.kind === 'base');
+  if (ref?.rankScores) return computeBaseRankCutoffs(ref.rankScores);
   return null;
 }
 
 export interface RawSweepCandidate {
   label: string;
   kind: SweepDeckEntry['kind'];
+  justSnapCount?: number;
+  justWindowPercent?: number;
+  justWindowMs?: number;
   intentCount?: number;
   intentLuckGP?: { g: number; p: number };
   intentSectionCap?: number;
@@ -1079,6 +1084,17 @@ export interface RawSweepCandidate {
   proven: boolean;
 }
 
+export function sweepEntryId(
+  canonId: string,
+  snapCount?: number,
+  anchorSnapCount?: number
+): string {
+  if (snapCount === undefined || anchorSnapCount === undefined || snapCount === anchorSnapCount) {
+    return canonId;
+  }
+  return `s${snapCount}:${canonId}`;
+}
+
 export function deckCanonicalId(members: string[], snaps: (string | null)[]): string {
   if (members.length <= 1) return JSON.stringify([members, snaps]);
   const leaderPair: [string, string | null] = [members[0], snaps[0] ?? null];
@@ -1095,7 +1111,7 @@ export function deckCanonicalId(members: string[], snaps: (string | null)[]): st
 }
 
 function candidateKindPriority(k: SweepDeckEntry['kind']): number {
-  if (k === 'base') return 0;
+  if (k === 'base' || k === 'zero-base' || k === 'snap-base') return 0;
   if (k === 'count' || k === 'luck-gp') return 1;
   if (k === 'sections') return 2;
   return 3;
@@ -1159,13 +1175,25 @@ function compareCandidatePriority(a: RawSweepCandidate, b: RawSweepCandidate): n
 
 /**
  * Deduplicates candidate decks with deterministic 1->2->3->4 priority merging,
- * computes deltas relative to base, and marks the exact (Total Score, Real Section Metric) Pareto frontier.
+ * computes deltas & rank cutoffs relative to `refBaseId` (0장 기준 1위 for JUST, or global base),
+ * and marks the exact (Total Score, Real Section Metric) Pareto frontier per snap-count layer.
  */
 export function finalizeParetoSweepEntries(
   baseId: string,
-  candidates: RawSweepCandidate[]
+  candidates: RawSweepCandidate[],
+  options?: { anchorSnapCount?: number; refBaseId?: string }
 ): SweepDeckEntry[] {
   if (!candidates.length) return [];
+
+  const hasLayers = candidates.some((c) => c.justSnapCount !== undefined);
+  const anchorSnapCount = hasLayers
+    ? options?.anchorSnapCount ??
+      Math.min(
+        ...candidates
+          .filter((c) => c.justSnapCount !== undefined)
+          .map((c) => c.justSnapCount!)
+      )
+    : undefined;
 
   const merged = new Map<
     string,
@@ -1176,7 +1204,8 @@ export function finalizeParetoSweepEntries(
   >();
 
   for (const c of candidates) {
-    const id = deckCanonicalId(c.members, c.snaps);
+    const canonId = deckCanonicalId(c.members, c.snaps);
+    const id = sweepEntryId(canonId, c.justSnapCount, anchorSnapCount);
     const existing = merged.get(id);
     if (!existing) {
       const sourceMap = new Map<string, RawSweepCandidate>();
@@ -1215,33 +1244,53 @@ export function finalizeParetoSweepEntries(
     }
   }
 
-  const baseRecord = merged.get(baseId) ?? [...merged.values()][0];
-  const baseScore = baseRecord.entry.score;
-  const baseMetric = baseRecord.entry.sectionMetric;
-  const baseRankScores = baseRecord.entry.rankScores;
+  const effectiveRefId =
+    options?.refBaseId && merged.has(options.refBaseId) ? options.refBaseId : baseId;
+  const refRecord = merged.get(effectiveRefId) ?? merged.get(baseId) ?? [...merged.values()][0];
+  const refScore = refRecord.entry.score;
+  const refMetric = refRecord.entry.sectionMetric;
+  const refRankScores = refRecord.entry.rankScores;
+  const baseDisplayLabel =
+    anchorSnapCount !== undefined && anchorSnapCount > 0 ? `${anchorSnapCount}장 기준 1위` : '기준 1위';
 
   const entries: SweepDeckEntry[] = [...merged.entries()].map(([id, { entry, sourceMap }]) => {
-    const scoreDelta = entry.score - baseScore;
+    const scoreDelta = entry.score - refScore;
     const scoreLossPercent =
-      baseScore > 0 ? Math.round(((baseScore - entry.score) / baseScore) * 10000) / 100 : 0;
+      refScore > 0 ? Math.round(((refScore - entry.score) / refScore) * 10000) / 100 : 0;
     const sectionMetricGainPercent =
-      baseMetric > 0 ? Math.round(((entry.sectionMetric - baseMetric) / baseMetric) * 1000) / 10 : 0;
+      refMetric > 0 ? Math.round(((entry.sectionMetric - refMetric) / refMetric) * 1000) / 10 : 0;
     const sortedSources = [...sourceMap.values()]
       .sort(compareCandidatePriority)
-      .map((s) => (s.kind === 'base' ? '기준 1위' : s.label));
+      .map((s) =>
+        s.kind === 'zero-base'
+          ? '0장 기준 1위'
+          : s.kind === 'base'
+          ? baseDisplayLabel
+          : s.label
+      );
     const uniqueSources = [...new Set(sortedSources)];
     const rankTier: RankReversalTier | undefined =
-      id === baseId
+      id === effectiveRefId
         ? 'base'
-        : entry.rankScores && baseRankScores
-        ? classifyRankReversalTier(entry.rankScores, baseRankScores)
+        : entry.rankScores && refRankScores
+        ? classifyRankReversalTier(entry.rankScores, refRankScores)
         : undefined;
 
     return {
       id,
-      label: entry.kind === 'base' ? '기준 1위' : entry.label,
+      label:
+        entry.kind === 'zero-base'
+          ? '0장 기준 1위'
+          : entry.kind === 'base'
+          ? baseDisplayLabel
+          : entry.label,
       sources: uniqueSources,
       kind: entry.kind,
+      ...(entry.justSnapCount !== undefined ? { justSnapCount: entry.justSnapCount } : {}),
+      ...(entry.justWindowPercent !== undefined
+        ? { justWindowPercent: entry.justWindowPercent }
+        : {}),
+      ...(entry.justWindowMs !== undefined ? { justWindowMs: entry.justWindowMs } : {}),
       intentCount: entry.kind === 'count' ? entry.intentCount ?? entry.missionCount : undefined,
       intentLuckGP:
         entry.kind === 'luck-gp'
@@ -1272,48 +1321,70 @@ export function finalizeParetoSweepEntries(
     };
   });
 
-  // Pareto dominance + Rank-reversal reachability test:
-  // 1) Base deck is always kept on the frontier as the anchor.
-  // 2) Any non-base deck strictly dominated in (score, sectionMetric) by a valid deck is excluded ('dominated').
-  // 3) Any non-base deck that cannot beat Base #1 even jumping 4~5th -> 1st ('impossible') is also
+  // Pareto dominance (scoped per snap-count layer!) + Global reference (0장 for JUST, else base) 4->1 reachability test:
+  // 1) Reference base deck (0장) and default anchor base deck (1장) are always kept on their respective frontiers.
+  // 2) Within each snap-count layer, any deck strictly dominated in (score, sectionMetric) is 'dominated'.
+  // 3) Any other deck that cannot beat Reference Base #1 even jumping 4~5th -> 1st ('impossible') is
   //    excluded from Pareto ('unreachable'), treated identically to dominated candidates.
   const SCORE_EPS = 1;
   const METRIC_EPS = 0.05;
 
-  for (const b of entries) {
-    if (b.id === baseId) {
-      b.pareto = true;
-      continue;
-    }
-    if (b.sectionMetric <= baseMetric + METRIC_EPS && b.score <= baseScore + SCORE_EPS) {
-      b.pareto = false;
-      b.nonParetoReason = 'dominated';
-      continue;
-    }
-    for (const a of entries) {
-      if (a.id === b.id) continue;
-      const geScore = a.score >= b.score - SCORE_EPS;
-      const geMetric = a.sectionMetric >= b.sectionMetric - METRIC_EPS;
-      const gtEither = a.score > b.score + SCORE_EPS || a.sectionMetric > b.sectionMetric + METRIC_EPS;
-      if (geScore && geMetric && gtEither) {
+  const byLayer = new Map<number, SweepDeckEntry[]>();
+  for (const e of entries) {
+    const lk = e.justSnapCount ?? -1;
+    const arr = byLayer.get(lk) ?? [];
+    arr.push(e);
+    byLayer.set(lk, arr);
+  }
+
+  for (const [, layerEntries] of byLayer.entries()) {
+    const layerBase =
+      layerEntries.find(
+        (e) => e.id === baseId || e.kind === 'zero-base' || e.kind === 'snap-base'
+      ) ?? null;
+    for (const b of layerEntries) {
+      if (b.id === effectiveRefId || b.id === baseId) {
+        b.pareto = true;
+        continue;
+      }
+      if (
+        layerBase &&
+        layerBase.id !== b.id &&
+        b.sectionMetric <= layerBase.sectionMetric + METRIC_EPS &&
+        b.score <= layerBase.score + SCORE_EPS
+      ) {
         b.pareto = false;
         b.nonParetoReason = 'dominated';
-        break;
+        continue;
       }
-    }
-    if (b.pareto && b.rankTier === 'impossible') {
-      b.pareto = false;
-      b.nonParetoReason = 'unreachable';
+      for (const a of layerEntries) {
+        if (a.id === b.id) continue;
+        const geScore = a.score >= b.score - SCORE_EPS;
+        const geMetric = a.sectionMetric >= b.sectionMetric - METRIC_EPS;
+        const gtEither = a.score > b.score + SCORE_EPS || a.sectionMetric > b.sectionMetric + METRIC_EPS;
+        if (geScore && geMetric && gtEither) {
+          b.pareto = false;
+          b.nonParetoReason = 'dominated';
+          break;
+        }
+      }
+      if (b.pareto && b.rankTier === 'impossible') {
+        b.pareto = false;
+        b.nonParetoReason = 'unreachable';
+      }
     }
   }
 
   entries.sort((a, b) => {
     if (a.pareto !== b.pareto) return a.pareto ? -1 : 1;
+    const sa = a.justSnapCount ?? 0;
+    const sb = b.justSnapCount ?? 0;
+    if (sa !== sb) return sa - sb;
     if (a.pareto) {
-      // Frontier: highest score (base) at top -> descending score / ascending sectionMetric staircase
+      // Frontier: highest score (layer base) at top -> descending score / ascending sectionMetric staircase
       return b.score - a.score || a.sectionMetric - b.sectionMetric;
     }
-    // Non-Pareto: unreachable (ranked by score DESC) & dominated
+    // Non-Pareto: unreachable & dominated sorted by score DESC
     return b.score - a.score || b.sectionMetric - a.sectionMetric;
   });
 
@@ -1324,9 +1395,19 @@ export function finalizeParetoSweepEntries(
 
 export function buildIntentFromSweepEntry(entry: SweepDeckEntry): DeckSelectionIntent {
   const loss = Math.max(0, Number.isFinite(entry.scoreLossPercent) ? entry.scoreLossPercent : 0);
+  const snapExtra =
+    entry.justSnapCount !== undefined ? { justSnapCount: entry.justSnapCount } : {};
+  if (entry.kind === 'zero-base' || entry.kind === 'snap-base') {
+    return {
+      kind: 'snap-base',
+      ...snapExtra,
+      targetLossPercent: loss,
+    };
+  }
   if (entry.kind === 'count') {
     return {
       kind: 'count',
+      ...snapExtra,
       targetCount: entry.intentCount ?? entry.missionCount,
       targetLossPercent: loss,
     };
@@ -1346,19 +1427,26 @@ export function buildIntentFromSweepEntry(entry: SweepDeckEntry): DeckSelectionI
   if (entry.kind === 'sections') {
     return {
       kind: 'sections',
+      ...snapExtra,
       targetLossPercent: loss,
     };
   }
   return {
     kind: 'candidates',
+    ...snapExtra,
     targetLossPercent: loss,
   };
 }
 
 export function formatSelectionIntent(intent: DeckSelectionIntent, mission: MissionKey): string {
   const tag = mission === 'just' ? 'JUST' : mission === 'combo' ? 'COMBO' : 'LUCK';
+  const snapPrefix =
+    mission === 'just' && intent.justSnapCount !== undefined ? `${intent.justSnapCount}장 · ` : '';
+  if (intent.kind === 'snap-base') {
+    return `${intent.justSnapCount ?? '?'}장 기준 1위`;
+  }
   if (intent.kind === 'count') {
-    return `${tag} ${intent.targetCount ?? 0}명`;
+    return `${snapPrefix}${tag} ${intent.targetCount ?? 0}명`;
   }
   if (intent.kind === 'luck-gp' && intent.targetLuckGP) {
     const { g, p } = intent.targetLuckGP;
@@ -1367,9 +1455,9 @@ export function formatSelectionIntent(intent: DeckSelectionIntent, mission: Miss
     return `LUCK ${g}+${p}`;
   }
   if (intent.kind === 'sections') {
-    return `구간최적 ≤${intent.targetLossPercent.toFixed(1)}%`;
+    return `${snapPrefix}구간최적 ≤${intent.targetLossPercent.toFixed(1)}%`;
   }
-  return '다목적 후보';
+  return `${snapPrefix}다목적 후보`;
 }
 
 export function buildDeckSelectionFromEntry(
@@ -1380,11 +1468,24 @@ export function buildDeckSelectionFromEntry(
     selectedAt?: number;
   }
 ): DeckSelection {
-  const kind: DeckSelection['kind'] = entry.kind === 'base' ? 'candidates' : entry.kind;
+  const kind: DeckSelection['kind'] =
+    entry.kind === 'base'
+      ? 'candidates'
+      : entry.kind === 'zero-base'
+      ? 'snap-base'
+      : entry.kind;
   const intent = options?.overrideIntent ?? buildIntentFromSweepEntry(entry);
+  const displayLabel =
+    entry.justSnapCount !== undefined &&
+    entry.kind !== 'zero-base' &&
+    entry.kind !== 'snap-base' &&
+    entry.kind !== 'base' &&
+    !entry.label.includes('장')
+      ? `${entry.justSnapCount}장 · ${entry.label}`
+      : entry.label;
   return {
     deckId: entry.id,
-    label: entry.label,
+    label: displayLabel,
     kind,
     intent,
     snapshot: {
@@ -1393,6 +1494,11 @@ export function buildDeckSelectionFromEntry(
       snaps: [...entry.snaps],
       score: entry.score,
       power: entry.power,
+      ...(entry.justSnapCount !== undefined ? { justSnapCount: entry.justSnapCount } : {}),
+      ...(entry.justWindowPercent !== undefined
+        ? { justWindowPercent: entry.justWindowPercent }
+        : {}),
+      ...(entry.justWindowMs !== undefined ? { justWindowMs: entry.justWindowMs } : {}),
       sectionMetric: entry.sectionMetric,
       sectionMetrics: entry.sectionMetrics ? [...entry.sectionMetrics] : undefined,
       scoreLossPercent: entry.scoreLossPercent,
@@ -1435,9 +1541,17 @@ function sortByScoreDesc(list: SweepDeckEntry[]): SweepDeckEntry[] {
 
 function findIntentMatchesOnPareto(
   paretoEntries: SweepDeckEntry[],
-  baseEntry: SweepDeckEntry,
+  layerBaseEntry: SweepDeckEntry | null,
   intent: DeckSelectionIntent
 ): SweepDeckEntry[] {
+  if (intent.kind === 'snap-base') {
+    const exact = paretoEntries.filter(
+      (e) => e.kind === 'zero-base' || e.kind === 'snap-base' || e.kind === 'base'
+    );
+    if (exact.length > 0) return sortByScoreDesc(exact);
+    return layerBaseEntry ? [layerBaseEntry] : [];
+  }
+
   if (intent.kind === 'count') {
     const k = intent.targetCount ?? 0;
     if (k <= 0) return [];
@@ -1445,8 +1559,8 @@ function findIntentMatchesOnPareto(
       (e) => e.kind === 'count' && (e.intentCount ?? e.missionCount) === k
     );
     if (exact.length > 0) return sortByScoreDesc(exact);
-    // If base #1 itself already satisfies >= k mission members, count:k sweep is skipped because base IS the max-score >=k deck
-    if (baseEntry.missionCount >= k) return [baseEntry];
+    // If the layer's base #1 itself already satisfies >= k mission members, count:k sweep is skipped because base IS the max-score >=k deck
+    if (layerBaseEntry && layerBaseEntry.missionCount >= k) return [layerBaseEntry];
     return [];
   }
 
@@ -1460,11 +1574,11 @@ function findIntentMatchesOnPareto(
     });
     if (exact.length > 0) return sortByScoreDesc(exact);
     if (
-      baseEntry.luckDetail &&
-      baseEntry.luckDetail.gaugeCount >= g &&
-      baseEntry.luckDetail.ptCount >= p
+      layerBaseEntry?.luckDetail &&
+      layerBaseEntry.luckDetail.gaugeCount >= g &&
+      layerBaseEntry.luckDetail.ptCount >= p
     ) {
-      return [baseEntry];
+      return [layerBaseEntry];
     }
     return [];
   }
@@ -1472,7 +1586,11 @@ function findIntentMatchesOnPareto(
   if (intent.kind === 'sections') {
     const maxLoss = Math.max(0, intent.targetLossPercent) + 0.5;
     const withinCap = paretoEntries.filter(
-      (e) => e.kind !== 'base' && e.scoreLossPercent <= maxLoss
+      (e) =>
+        e.kind !== 'base' &&
+        e.kind !== 'zero-base' &&
+        e.kind !== 'snap-base' &&
+        e.scoreLossPercent <= maxLoss
     );
     if (withinCap.length > 0) {
       // Sections intent ("구간최적 <= L%"): highest sectionMetric within cap, tie-break by highest score
@@ -1492,11 +1610,14 @@ function findIntentMatchesOnPareto(
  * Resolves a previously adopted non-base Pareto deck against a freshly computed Pareto frontier.
  *
  * Unified rules:
+ * - For layered JUST selections (`intent.justSnapCount !== undefined`), scopes Rule 0 & Intent Match
+ *   to that snap-count layer and Dominators to `>= targetSnapCount` so we never silently downgrade
+ *   the player's JUST snap count!
  * - Rule 0 (Unchanged): Previous deck still sits on the new Pareto frontier with no intent conflict -> keep quietly.
  * - Otherwise, single 3-step ladder (highest score within each tier):
- *   1. Intent match (count / luck-gp / sections ceiling)
+ *   1. Intent match (snap-base / count / luck-gp / sections ceiling)
  *   2. Strict dominators of previous deck (evaluated under current box & attribute) -> highest score
- *   3. Fallback -> highest score on frontier (= base #1) with review prompt
+ *   3. Fallback -> layer base (if present) or global base #1 with review prompt
  */
 export function resolveSelectionAfterSweep(
   params: ResolveSelectionParams
@@ -1508,6 +1629,7 @@ export function resolveSelectionAfterSweep(
 
   const paretoEntries = sweepEntries.filter((e) => e.pareto);
   const baseEntry = paretoEntries.find((e) => e.kind === 'base') ?? paretoEntries[0] ?? null;
+  const refBaseEntry = paretoEntries.find((e) => e.kind === 'zero-base') ?? baseEntry;
 
   if (!baseEntry) {
     return {
@@ -1522,8 +1644,40 @@ export function resolveSelectionAfterSweep(
     };
   }
 
+  const intent = previousSelection.intent;
+  const hasLayers = sweepEntries.some((e) => e.justSnapCount !== undefined);
+  const targetSnapCount =
+    mission === 'just' && hasLayers
+      ? intent.justSnapCount ?? previousSelection.snapshot.justSnapCount
+      : undefined;
+
+  const scopedSweepEntries =
+    targetSnapCount !== undefined
+      ? sweepEntries.filter((e) => e.justSnapCount === targetSnapCount)
+      : sweepEntries;
+  const scopedParetoEntries =
+    targetSnapCount !== undefined
+      ? paretoEntries.filter((e) => e.justSnapCount === targetSnapCount)
+      : paretoEntries;
+  const scopedBaseEntry =
+    scopedParetoEntries.find(
+      (e) => e.kind === 'base' || e.kind === 'zero-base' || e.kind === 'snap-base'
+    ) ??
+    scopedParetoEntries[0] ??
+    null;
+
+  const prevCanonId = deckCanonicalId(
+    previousSelection.snapshot.members,
+    previousSelection.snapshot.snaps
+  );
+
   // Apples-to-apples evaluation of D_old under the NEW box & NEW attribute
-  const existingInSweep = sweepEntries.find((e) => e.id === previousSelection.deckId) ?? null;
+  const existingInSweep =
+    scopedSweepEntries.find((e) => e.id === previousSelection.deckId) ??
+    scopedSweepEntries.find((e) => deckCanonicalId(e.members, e.snaps) === prevCanonId) ??
+    sweepEntries.find((e) => deckCanonicalId(e.members, e.snaps) === prevCanonId) ??
+    null;
+  const refScoreForLoss = refBaseEntry?.score ?? baseEntry.score;
   const prevEval = existingInSweep
     ? {
         score: existingInSweep.score,
@@ -1535,22 +1689,32 @@ export function resolveSelectionAfterSweep(
         score: previousDeckEval.score,
         sectionMetric: previousDeckEval.sectionMetric,
         scoreLossPercent:
-          baseEntry.score > 0
-            ? Math.round(((baseEntry.score - previousDeckEval.score) / baseEntry.score) * 10000) / 100
+          refScoreForLoss > 0
+            ? Math.round(((refScoreForLoss - previousDeckEval.score) / refScoreForLoss) * 10000) /
+              100
             : 0,
       }
     : null;
 
-  const exactOnPareto = paretoEntries.find((e) => e.id === previousSelection.deckId) ?? null;
-  const intent = previousSelection.intent;
+  const exactOnPareto =
+    scopedParetoEntries.find((e) => e.id === previousSelection.deckId) ??
+    scopedParetoEntries.find((e) => deckCanonicalId(e.members, e.snaps) === prevCanonId) ??
+    null;
   const intentLabel = formatSelectionIntent(intent, mission);
 
   // Strict dominators over D_old under current box & attribute, sorted by score DESC
+  // When targeting a specific JUST snap count, only consider decks with >= targetSnapCount!
+  const dominatorPool =
+    targetSnapCount !== undefined
+      ? paretoEntries.filter((e) => (e.justSnapCount ?? 0) >= targetSnapCount)
+      : paretoEntries;
+
   const dominators = prevEval
     ? sortByScoreDesc(
-        paretoEntries.filter(
+        dominatorPool.filter(
           (e) =>
             e.id !== previousSelection.deckId &&
+            e.id !== exactOnPareto?.id &&
             e.score >= prevEval.score - SCORE_EPS &&
             e.sectionMetric >= prevEval.sectionMetric - METRIC_EPS &&
             (e.score > prevEval.score + SCORE_EPS || e.sectionMetric > prevEval.sectionMetric + METRIC_EPS)
@@ -1560,7 +1724,7 @@ export function resolveSelectionAfterSweep(
   const dominatorIds = dominators.map((e) => e.id);
   const baseIsDominator = dominators.some((e) => e.kind === 'base');
 
-  const intentMatches = findIntentMatchesOnPareto(paretoEntries, baseEntry, intent);
+  const intentMatches = findIntentMatchesOnPareto(scopedParetoEntries, scopedBaseEntry, intent);
 
   // ===== RULE 0: Previous deck still on Pareto with no intent conflict =====
   if (exactOnPareto) {
@@ -1581,7 +1745,7 @@ export function resolveSelectionAfterSweep(
     }
 
     let hasIntentConflict = false;
-    if (intent.kind === 'count' || intent.kind === 'luck-gp') {
+    if (intent.kind === 'snap-base' || intent.kind === 'count' || intent.kind === 'luck-gp') {
       hasIntentConflict = intentMatches.length > 0 && intentMatches[0].id !== exactOnPareto.id;
     } else if (intent.kind === 'sections') {
       hasIntentConflict = exactOnPareto.scoreLossPercent > intent.targetLossPercent + 1.0;
@@ -1711,17 +1875,39 @@ export function resolveSelectionAfterSweep(
     };
   }
 
-  // ===== STEP 3: Fallback -> highest total score on frontier (= base #1) =====
+  // ===== STEP 3: Fallback -> layer base (if still viable) or global base #1 =====
+  if (targetSnapCount !== undefined && scopedBaseEntry && scopedBaseEntry.kind !== 'base') {
+    const resolution: DeckSelectionResolution = {
+      status: 'fallback-base',
+      note: `${targetSnapCount}장 파레토 변동 · ${targetSnapCount}장 기준 1위로 이동 (재선택 권장)`,
+      previousDeckId: previousSelection.deckId,
+      previousDeckStillOnPareto: Boolean(exactOnPareto),
+      previousDeckEval: prevEval ?? undefined,
+      needsReview: true,
+      resolvedAt: now,
+    };
+    return {
+      nextSelection: buildDeckSelectionFromEntry(scopedBaseEntry, { resolution }),
+      activeEntry: scopedBaseEntry,
+      resolution,
+    };
+  }
+
   const hasAlternatives = paretoEntries.length > 1;
+  const fallbackNote =
+    targetSnapCount !== undefined && scopedParetoEntries.length === 0
+      ? `${targetSnapCount}장 레이어 역전 불가/없음 · 기준 1위로 복귀`
+      : hasAlternatives
+      ? '파레토 변동 · 기준 1위로 복귀 (재선택 권장)'
+      : '파레토 대안 없음 · 기준 1위로 복귀';
+
   const resolution: DeckSelectionResolution = {
     status: 'fallback-base',
-    note: hasAlternatives
-      ? '파레토 변동 · 기준 1위로 복귀 (재선택 권장)'
-      : '파레토 대안 없음 · 기준 1위로 복귀',
+    note: fallbackNote,
     previousDeckId: previousSelection.deckId,
     previousDeckStillOnPareto: Boolean(exactOnPareto),
     previousDeckEval: prevEval ?? undefined,
-    needsReview: hasAlternatives,
+    needsReview: true,
     resolvedAt: now,
   };
 

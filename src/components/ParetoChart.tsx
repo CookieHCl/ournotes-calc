@@ -1,7 +1,28 @@
 import React, { useId, useMemo, useState } from 'react';
 import { Check, Pin, RotateCcw, Sparkles, X } from 'lucide-react';
 import { RANK_TIER_META } from '../haneoka/gekisoSweep';
-import type { GekisoRankCutoffs, MissionKey, ParetoFrontierPoint, SweepDeckEntry } from '../types';
+import { formatJustTierWindow } from '../haneoka/justSnaps';
+import type {
+  GekisoRankCutoffs,
+  JustSnapTierInfo,
+  MissionKey,
+  ParetoFrontierPoint,
+  SweepDeckEntry,
+} from '../types';
+
+export const JUST_LAYER_COLORS: Record<number, string> = {
+  0: '#e2e8f0',
+  1: '#f59e0b',
+  2: '#38bdf8',
+  3: '#4ade80',
+  4: '#c084fc',
+  5: '#fb7185',
+};
+
+export function getJustLayerColor(snapCount: number | undefined): string {
+  if (snapCount === undefined) return '#f59e0b';
+  return JUST_LAYER_COLORS[snapCount] ?? '#38bdf8';
+}
 
 export interface ParetoOverlayPreview {
   memberKey: string;
@@ -29,6 +50,12 @@ interface ParetoChartProps {
   onShowCeilingChange?: (show: boolean) => void;
   ceilingPoints?: ParetoFrontierPoint[];
   rankCutoffs?: GekisoRankCutoffs | null;
+  multiLayerMode?: boolean;
+  justSnapTiers?: JustSnapTierInfo[];
+  anchorSnapCount?: number;
+  baseScoreForLoss?: number;
+  /** Optional separate 0장 JUST 0% benchmark deck rendered as an unconnected 0% reference marker */
+  referenceBaseEntry?: SweepDeckEntry | null;
   overlayPreview?: ParetoOverlayPreview | null;
   onClearOverlay?: () => void;
   onHover: (id: string | null) => void;
@@ -67,9 +94,13 @@ const fmtSignedMetric = (mission: MissionKey, delta: number) => {
   return `${r > 0 ? '+' : ''}${r.toFixed(1)}`;
 };
 
-function kindColor(entry: SweepDeckEntry): string {
+function kindColor(entry: SweepDeckEntry, multiLayerMode = false): string {
   if (!entry.pareto) return 'rgba(148, 163, 184, 0.5)';
-  if (entry.kind === 'base') return '#f59e0b';
+  if (entry.kind === 'zero-base') return '#f8fafc';
+  if (multiLayerMode && entry.justSnapCount !== undefined) {
+    return getJustLayerColor(entry.justSnapCount);
+  }
+  if (entry.kind === 'base' || entry.kind === 'snap-base') return '#f59e0b';
   if (entry.kind === 'sections') return '#4ade80';
   if (entry.kind === 'candidates') return '#c084fc';
   return '#38bdf8';
@@ -91,6 +122,11 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
   onShowCeilingChange,
   ceilingPoints,
   rankCutoffs,
+  multiLayerMode = false,
+  justSnapTiers,
+  anchorSnapCount,
+  baseScoreForLoss: propBaseScoreForLoss,
+  referenceBaseEntry = null,
   overlayPreview,
   onClearOverlay,
   onHover,
@@ -122,9 +158,47 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
   const dominatedEntries = useMemo(() => entries.filter((e) => !e.pareto), [entries]);
   const paretoIndexMap = useMemo(() => {
     const m = new Map<string, number>();
-    paretoEntries.forEach((e, i) => m.set(e.id, i + 1));
+    if (multiLayerMode) {
+      const counts = new Map<number, number>();
+      for (const e of paretoEntries) {
+        const lk = e.justSnapCount ?? 0;
+        const next = (counts.get(lk) ?? 0) + 1;
+        counts.set(lk, next);
+        m.set(e.id, next);
+      }
+    } else {
+      paretoEntries.forEach((e, i) => m.set(e.id, i + 1));
+    }
     return m;
-  }, [paretoEntries]);
+  }, [paretoEntries, multiLayerMode]);
+
+  const singleLayerColor = useMemo(() => {
+    if (multiLayerMode || mission !== 'just') return missionColor;
+    const sc = paretoEntries[0]?.justSnapCount ?? entries[0]?.justSnapCount;
+    return sc !== undefined ? getJustLayerColor(sc) : missionColor;
+  }, [multiLayerMode, mission, missionColor, paretoEntries, entries]);
+
+  const legendLayers = useMemo(() => {
+    if (!multiLayerMode) return [];
+    const presentCounts = new Set(paretoEntries.map((e) => e.justSnapCount).filter((x): x is number => x !== undefined));
+    if (justSnapTiers?.length) {
+      return justSnapTiers.filter((t) => presentCounts.has(t.snapCount));
+    }
+    const byCount = new Map<number, JustSnapTierInfo>();
+    for (const e of paretoEntries) {
+      if (e.justSnapCount === undefined || byCount.has(e.justSnapCount)) continue;
+      byCount.set(e.justSnapCount, {
+        snapCount: e.justSnapCount,
+        percent: e.justWindowPercent ?? 0,
+        minimumMs: e.justWindowMs ?? 2,
+      });
+    }
+    return [...byCount.values()].sort((a, b) => a.snapCount - b.snapCount);
+  }, [multiLayerMode, paretoEntries, justSnapTiers]);
+
+  const hasZeroRef = Boolean(
+    referenceBaseEntry || entries.some((e) => e.kind === 'zero-base')
+  );
 
   const visibleEntries = useMemo(
     () => (showDominated ? entries : paretoEntries),
@@ -148,7 +222,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
     yTicks,
     cutoffLinesPx,
     unreachableShadePx,
-    frontierPath,
+    frontierCurves,
     areaPath,
     ceilingPath,
     overlayPath,
@@ -159,7 +233,11 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
     labelOffsets,
   } = useMemo(() => {
     const baseScoreForLoss =
-      paretoEntries.find((e) => e.kind === 'base')?.score ?? paretoEntries[0]?.score ?? 0;
+      propBaseScoreForLoss ??
+      referenceBaseEntry?.score ??
+      paretoEntries.find((e) => e.kind === 'zero-base' || e.kind === 'base')?.score ??
+      paretoEntries[0]?.score ??
+      0;
     const toLoss = (sc: number) =>
       baseScoreForLoss > 0
         ? Math.round(((baseScoreForLoss - sc) / baseScoreForLoss) * 10000) / 100
@@ -279,6 +357,10 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
 
     const xs = visibleEntries.map((e) => (xMode === 'loss' ? e.scoreLossPercent : e.score));
     const ys = visibleEntries.map((e) => e.sectionMetric);
+    if (referenceBaseEntry) {
+      xs.push(xMode === 'loss' ? referenceBaseEntry.scoreLossPercent : referenceBaseEntry.score);
+      ys.push(referenceBaseEntry.sectionMetric);
+    }
 
     if (showCeiling && resolvedCeilingNodes.length > 0) {
       for (const n of resolvedCeilingNodes) {
@@ -394,20 +476,85 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       }
     }
 
-    const sortedFrontier = [...paretoEntries].sort((a, b) =>
-      xMode === 'loss' ? a.scoreLossPercent - b.scoreLossPercent : a.score - b.score
-    );
-    const pts = sortedFrontier.map((e) => ({
-      id: e.id,
-      x: mapX(xMode === 'loss' ? e.scoreLossPercent : e.score),
-      y: mapY(e.sectionMetric),
-    }));
+    interface FrontierCurveItem {
+      key: string;
+      color: string;
+      d: string;
+      isAnchor: boolean;
+    }
 
-    const lineD = pts.length >= 2 ? pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ') : '';
-    const areaD =
-      pts.length >= 2
-        ? `${lineD} L${pts[pts.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} L${pts[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`
-        : '';
+    const curves: FrontierCurveItem[] = [];
+    let areaD = '';
+    const allLabelPts: { id: string; x: number; y: number }[] = [];
+
+    if (multiLayerMode) {
+      const grouped = new Map<number, SweepDeckEntry[]>();
+      for (const e of paretoEntries) {
+        const lk = e.justSnapCount ?? 0;
+        const arr = grouped.get(lk) ?? [];
+        arr.push(e);
+        grouped.set(lk, arr);
+      }
+      const layerKeys = [...grouped.keys()].sort((a, b) => a - b);
+      // Draw higher-snap layers underneath, anchor layer (1장) crisp on top
+      const drawOrder = [...layerKeys].reverse();
+      const firstKey = layerKeys[0];
+
+      for (const lk of drawOrder) {
+        const list = [...(grouped.get(lk) ?? [])].sort((a, b) =>
+          xMode === 'loss' ? a.scoreLossPercent - b.scoreLossPercent : a.score - b.score
+        );
+        const pts = list.map((e) => ({
+          id: e.id,
+          x: mapX(xMode === 'loss' ? e.scoreLossPercent : e.score),
+          y: mapY(e.sectionMetric),
+          isLayerBase: e.kind === 'base' || e.kind === 'snap-base',
+        }));
+        const d =
+          pts.length >= 2
+            ? pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
+            : '';
+        if (d) {
+          curves.push({
+            key: `layer-${lk}`,
+            color: getJustLayerColor(lk),
+            d,
+            isAnchor: lk === firstKey,
+          });
+        }
+        if (lk === firstKey && d) {
+          areaD = `${d} L${pts[pts.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} L${pts[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+        }
+        for (const p of pts) {
+          if (p.isLayerBase || p.id === adoptedId) {
+            allLabelPts.push({ id: p.id, x: p.x, y: p.y });
+          }
+        }
+      }
+    } else {
+      const sortedFrontier = [...paretoEntries].sort((a, b) =>
+        xMode === 'loss' ? a.scoreLossPercent - b.scoreLossPercent : a.score - b.score
+      );
+      const pts = sortedFrontier.map((e) => ({
+        id: e.id,
+        x: mapX(xMode === 'loss' ? e.scoreLossPercent : e.score),
+        y: mapY(e.sectionMetric),
+      }));
+      const lineD =
+        pts.length >= 2
+          ? pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
+          : '';
+      if (lineD) {
+        curves.push({
+          key: 'single',
+          color: singleLayerColor,
+          d: lineD,
+          isAnchor: true,
+        });
+        areaD = `${lineD} L${pts[pts.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} L${pts[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+      }
+      allLabelPts.push(...pts);
+    }
 
     const ceilPts =
       showCeiling && resolvedCeilingNodes.length > 0
@@ -452,13 +599,24 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
         ? ovPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ')
         : '';
 
-    const base = paretoEntries.find((e) => e.kind === 'base');
+    const base =
+      referenceBaseEntry ??
+      paretoEntries.find((e) => e.kind === 'zero-base') ??
+      paretoEntries.find((e) => e.kind === 'base') ??
+      paretoEntries.find((e) => e.kind === 'snap-base');
     const bY = base ? mapY(base.sectionMetric) : null;
 
-    // Simple collision avoidance for #1, #2... labels on Pareto points
+    // Simple collision avoidance for labels on Pareto points (including 0장 reference marker first)
+    if (referenceBaseEntry) {
+      allLabelPts.unshift({
+        id: referenceBaseEntry.id,
+        x: mapX(xMode === 'loss' ? referenceBaseEntry.scoreLossPercent : referenceBaseEntry.score),
+        y: mapY(referenceBaseEntry.sectionMetric),
+      });
+    }
     const offsets = new Map<string, { dx: number; dy: number; anchor: 'start' | 'middle' | 'end' }>();
     const placed: { x: number; y: number }[] = [];
-    for (const p of pts) {
+    for (const p of allLabelPts) {
       let dy = -11;
       let dx = 0;
       let anchor: 'start' | 'middle' | 'end' = 'middle';
@@ -472,7 +630,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       if (p.y < padT + 20) dy = 16;
       // Nudge vertically if colliding with an already placed label
       for (const prev of placed) {
-        if (Math.abs(prev.x - (p.x + dx)) < 26 && Math.abs(prev.y - (p.y + dy)) < 14) {
+        if (Math.abs(prev.x - (p.x + dx)) < 28 && Math.abs(prev.y - (p.y + dy)) < 14) {
           dy = dy < 0 ? 16 : -13;
         }
       }
@@ -487,7 +645,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       yTicks: yTickArr,
       cutoffLinesPx: cutoffLines,
       unreachableShadePx: unreachableShade,
-      frontierPath: lineD,
+      frontierCurves: curves,
       areaPath: areaD,
       ceilingPath: ceilD,
       overlayPath: ovD,
@@ -497,23 +655,42 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       baseY: bY,
       labelOffsets: offsets,
     };
-  }, [visibleEntries, paretoEntries, mission, xMode, plotW, plotH, showCeiling, ceilingPoints, rankCutoffs, overlayPreview]);
+  }, [
+    visibleEntries,
+    paretoEntries,
+    mission,
+    xMode,
+    plotW,
+    plotH,
+    showCeiling,
+    ceilingPoints,
+    rankCutoffs,
+    overlayPreview,
+    multiLayerMode,
+    singleLayerColor,
+    adoptedId,
+    propBaseScoreForLoss,
+    referenceBaseEntry,
+  ]);
 
   const activeEntry = useMemo(() => {
     if (hoveredId) {
+      if (referenceBaseEntry && referenceBaseEntry.id === hoveredId) return referenceBaseEntry;
       const hit = entries.find((e) => e.id === hoveredId);
       if (hit) return hit;
     }
     if (selectedId) {
+      if (referenceBaseEntry && referenceBaseEntry.id === selectedId) return referenceBaseEntry;
       const hit = entries.find((e) => e.id === selectedId);
       if (hit) return hit;
     }
     if (adoptedId) {
+      if (referenceBaseEntry && referenceBaseEntry.id === adoptedId) return referenceBaseEntry;
       const hit = entries.find((e) => e.id === adoptedId);
       if (hit) return hit;
     }
-    return paretoEntries[paretoEntries.length - 1] ?? paretoEntries[0] ?? null;
-  }, [hoveredId, selectedId, adoptedId, entries, paretoEntries]);
+    return paretoEntries[paretoEntries.length - 1] ?? paretoEntries[0] ?? referenceBaseEntry ?? null;
+  }, [hoveredId, selectedId, adoptedId, entries, paretoEntries, referenceBaseEntry]);
 
   const activeOverlayHover = useMemo(() => {
     if (!hoveredSpecial || hoveredSpecial.kind !== 'overlay' || !overlayPreview) return null;
@@ -538,24 +715,63 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       }
     : null;
 
-  if (!entries.length) return null;
+  if (!entries.length && !referenceBaseEntry) return null;
 
   return (
     <div className="pareto-chart-card">
       <div className="pareto-chart-head">
         <div className="pareto-chart-legend">
-          <span className="pareto-legend-item">
-            <span className="pareto-dot" style={{ background: '#f59e0b' }} /> 기준 1위
-          </span>
-          <span className="pareto-legend-item">
-            <span className="pareto-dot" style={{ background: '#38bdf8' }} /> 명수/B안 스윕
-          </span>
-          <span className="pareto-legend-item">
-            <span className="pareto-dot" style={{ background: '#4ade80' }} /> 구간최적
-          </span>
-          <span className="pareto-legend-item">
-            <span className="pareto-dot" style={{ background: '#c084fc' }} /> 다목적 후보
-          </span>
+          {referenceBaseEntry && (
+            <span className="pareto-legend-item tabular">
+              <span
+                className="pareto-dot"
+                style={{
+                  background: '#f8fafc',
+                  border: '2px solid #fbbf24',
+                  width: 9,
+                  height: 9,
+                }}
+              />
+              <strong style={{ color: '#fde68a' }}>0장 기준</strong>
+              <span style={{ color: 'var(--text-muted)' }}>
+                (
+                {formatJustTierWindow(
+                  referenceBaseEntry.justWindowPercent ?? 0,
+                  referenceBaseEntry.justWindowMs ?? 2
+                )}
+                )
+              </span>
+            </span>
+          )}
+          {multiLayerMode && legendLayers.length > 0 ? (
+            legendLayers.map((tier) => (
+              <span key={tier.snapCount} className="pareto-legend-item tabular">
+                <span
+                  className="pareto-dot"
+                  style={{ background: getJustLayerColor(tier.snapCount) }}
+                />
+                <strong style={{ color: '#e2e8f0' }}>{tier.snapCount}장</strong>
+                <span style={{ color: 'var(--text-muted)' }}>
+                  ({formatJustTierWindow(tier.percent, tier.minimumMs)})
+                </span>
+              </span>
+            ))
+          ) : (
+            <>
+              <span className="pareto-legend-item">
+                <span className="pareto-dot" style={{ background: '#f59e0b' }} /> 기준 1위
+              </span>
+              <span className="pareto-legend-item">
+                <span className="pareto-dot" style={{ background: '#38bdf8' }} /> 명수/B안 스윕
+              </span>
+              <span className="pareto-legend-item">
+                <span className="pareto-dot" style={{ background: '#4ade80' }} /> 구간최적
+              </span>
+              <span className="pareto-legend-item">
+                <span className="pareto-dot" style={{ background: '#c084fc' }} /> 다목적 후보
+              </span>
+            </>
+          )}
           {adoptedId && (
             <span className="pareto-legend-item">
               <span
@@ -637,7 +853,13 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
 
       {rankCutoffs && (
         <div className="pareto-cutoff-strip tabular">
-          <span className="pareto-cutoff-strip__label">기준 1위 절대선</span>
+          <span className="pareto-cutoff-strip__label">
+            {hasZeroRef
+              ? '0장 기준 1위 절대선'
+              : anchorSnapCount && anchorSnapCount > 0
+              ? `${anchorSnapCount}장 기준 1위 절대선`
+              : '기준 1위 절대선'}
+          </span>
           <span
             className="pareto-cutoff-chip"
             style={{
@@ -714,8 +936,8 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       >
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={missionColor} stopOpacity="0.22" />
-            <stop offset="100%" stopColor={missionColor} stopOpacity="0.01" />
+            <stop offset="0%" stopColor={singleLayerColor} stopOpacity="0.22" />
+            <stop offset="100%" stopColor={singleLayerColor} stopOpacity="0.01" />
           </linearGradient>
           <marker
             id={arrowMarkerId}
@@ -861,18 +1083,20 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
           </g>
         ))}
 
-        {/* Pareto frontier area + curve */}
+        {/* Pareto frontier area + curve(s) */}
         {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
-        {frontierPath && (
+        {frontierCurves.map((curve) => (
           <path
-            d={frontierPath}
+            key={curve.key}
+            d={curve.d}
             fill="none"
-            stroke={missionColor}
-            strokeWidth={2.2}
+            stroke={curve.color}
+            strokeWidth={curve.isAnchor ? 2.3 : 2.0}
+            strokeOpacity={curve.isAnchor ? 0.96 : 0.88}
             strokeLinejoin="round"
             strokeLinecap="round"
           />
-        )}
+        ))}
 
         {/* Dominated points (rendered underneath Pareto points) */}
         {showDominated &&
@@ -903,18 +1127,91 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
             );
           })}
 
+        {/* Separate 0장 JUST 0% Reference Benchmark Marker (unconnected 0% anchor) */}
+        {referenceBaseEntry && (() => {
+          const r = referenceBaseEntry;
+          const cx = xToPx(xMode === 'loss' ? r.scoreLossPercent : r.score);
+          const cy = yToPx(r.sectionMetric);
+          const isAdopted = r.id === adoptedId;
+          const isActive = hoveredId === r.id || selectedId === r.id;
+          const off = labelOffsets.get(r.id) ?? { dx: 6, dy: -11, anchor: 'start' as const };
+          return (
+            <g
+              key={r.id}
+              style={{ cursor: 'pointer' }}
+              onMouseEnter={() => {
+                setHoveredSpecial(null);
+                onHover(r.id);
+              }}
+              onClick={() => onSelect(r.id)}
+            >
+              <circle cx={cx} cy={cy} r={14} fill="transparent" />
+              {isAdopted && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={12}
+                  fill="rgba(45, 212, 191, 0.18)"
+                  stroke="#2dd4bf"
+                  strokeWidth={2}
+                />
+              )}
+              {isActive && (
+                <circle
+                  cx={cx}
+                  cy={cy}
+                  r={13.5}
+                  fill="rgba(251, 191, 36, 0.2)"
+                  stroke="#fbbf24"
+                  strokeWidth={1.3}
+                />
+              )}
+              <circle
+                cx={cx}
+                cy={cy}
+                r={isActive ? 7.6 : 6.6}
+                fill="#f8fafc"
+                stroke="#fbbf24"
+                strokeWidth={2.2}
+              />
+              <text
+                x={cx + off.dx}
+                y={cy + off.dy}
+                textAnchor={off.anchor}
+                fill={isAdopted ? '#5eead4' : '#fde68a'}
+                fontSize={isActive || isAdopted ? '11' : '10'}
+                fontWeight={700}
+                className="tabular"
+                pointerEvents="none"
+              >
+                0장 기준{isAdopted ? ' ★' : ''}
+              </text>
+            </g>
+          );
+        })()}
+
         {/* Pareto frontier points + rank labels */}
-        {paretoEntries.map((e) => {
+        {(multiLayerMode ? [...paretoEntries].reverse() : paretoEntries).map((e) => {
           const cx = xToPx(xMode === 'loss' ? e.scoreLossPercent : e.score);
           const cy = yToPx(e.sectionMetric);
           const isBase = e.kind === 'base';
+          const isZeroBase = e.kind === 'zero-base';
+          const isLayerBase = isBase || isZeroBase || e.kind === 'snap-base';
           const isAdopted = e.id === adoptedId;
           const isDominator = dominatorSet.has(e.id);
           const isPrevDeck = Boolean(previousDeckId && e.id === previousDeckId);
           const isActive = hoveredId === e.id || selectedId === e.id;
-          const color = kindColor(e);
+          const color = kindColor(e, multiLayerMode);
           const rankNum = paretoIndexMap.get(e.id) ?? 0;
           const off = labelOffsets.get(e.id) ?? { dx: 0, dy: -11, anchor: 'middle' as const };
+          const showPointLabel = !multiLayerMode || isLayerBase || isAdopted || isActive;
+          const pointLabelText = isZeroBase
+            ? `0장 기준${isAdopted ? ' ★' : ''}`
+            : multiLayerMode
+            ? isLayerBase
+              ? `${e.justSnapCount ?? 0}장${isAdopted ? ' ★' : ''}`
+              : `${e.justSnapCount ?? 0}장-#${rankNum}${isAdopted ? ' ★' : ''}`
+            : `${isLayerBase ? '기준' : `#${rankNum}`}${isAdopted ? ' ★' : ''}`;
           return (
             <g
               key={e.id}
@@ -930,7 +1227,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                 <circle
                   cx={cx}
                   cy={cy}
-                  r={isBase ? 11.5 : 10.2}
+                  r={isLayerBase ? 11.5 : 10.2}
                   fill="rgba(45, 212, 191, 0.16)"
                   stroke="#2dd4bf"
                   strokeWidth={2}
@@ -940,7 +1237,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                 <circle
                   cx={cx}
                   cy={cy}
-                  r={isBase ? 10.5 : 9}
+                  r={isLayerBase ? 10.5 : 9}
                   fill="none"
                   stroke="#4ade80"
                   strokeDasharray="2.5 2"
@@ -962,7 +1259,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                 <circle
                   cx={cx}
                   cy={cy}
-                  r={isBase ? 13 : 11.5}
+                  r={isLayerBase ? 13 : 11.5}
                   fill={color}
                   fillOpacity={0.2}
                   stroke={color}
@@ -972,24 +1269,35 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
               <circle
                 cx={cx}
                 cy={cy}
-                r={isBase ? (isActive ? 7.5 : 6.5) : isActive ? 6.5 : 5.2}
+                r={isLayerBase ? (isActive ? 7.5 : 6.4) : isActive ? 6.5 : 4.9}
                 fill={color}
-                stroke="#0b0e14"
-                strokeWidth={1.8}
+                stroke={multiLayerMode && isLayerBase ? '#f8fafc' : '#0b0e14'}
+                strokeWidth={multiLayerMode && isLayerBase ? 1.8 : 1.7}
               />
-              <text
-                x={cx + off.dx}
-                y={cy + off.dy}
-                textAnchor={off.anchor}
-                fill={isAdopted ? '#5eead4' : isActive ? '#ffffff' : isBase ? '#fde68a' : '#e2e8f0'}
-                fontSize={isActive || isAdopted ? '11' : '10'}
-                fontWeight={700}
-                className="tabular"
-                pointerEvents="none"
-              >
-                {isBase ? '기준' : `#${rankNum}`}
-                {isAdopted ? ' ★' : ''}
-              </text>
+              {showPointLabel && (
+                <text
+                  x={cx + off.dx}
+                  y={cy + off.dy}
+                  textAnchor={off.anchor}
+                  fill={
+                    isAdopted
+                      ? '#5eead4'
+                      : isActive
+                      ? '#ffffff'
+                      : multiLayerMode && isLayerBase
+                      ? color
+                      : isLayerBase
+                      ? '#fde68a'
+                      : '#e2e8f0'
+                  }
+                  fontSize={isActive || isAdopted ? '11' : '10'}
+                  fontWeight={700}
+                  className="tabular"
+                  pointerEvents="none"
+                >
+                  {pointLabelText}
+                </text>
+              )}
             </g>
           );
         })}
@@ -1317,39 +1625,75 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
             </div>
           </div>
         );
-      })() : activeEntry && (
+      })() : activeEntry && (() => {
+        const isInspectorRefBase =
+          activeEntry.kind === 'zero-base' || (!hasZeroRef && activeEntry.kind === 'base');
+        const showInspectorRankTier =
+          !isInspectorRefBase &&
+          activeEntry.rankTier &&
+          activeEntry.rankTier !== 'base' &&
+          activeEntry.scoreLossPercent > 0.05;
+        return (
         <div className="pareto-inspector tabular">
           <div className="pareto-inspector__main">
             <span
               className="pareto-dot"
-              style={{ background: kindColor(activeEntry), width: 9, height: 9 }}
+              style={
+                activeEntry.kind === 'zero-base'
+                  ? {
+                      background: '#f8fafc',
+                      border: '2px solid #fbbf24',
+                      width: 9,
+                      height: 9,
+                    }
+                  : { background: kindColor(activeEntry, multiLayerMode), width: 9, height: 9 }
+              }
             />
+            {activeEntry.justSnapCount !== undefined && (
+              <span
+                className="badge tabular"
+                style={{
+                  color: getJustLayerColor(activeEntry.justSnapCount),
+                  borderColor: `${getJustLayerColor(activeEntry.justSnapCount)}66`,
+                  background: `${getJustLayerColor(activeEntry.justSnapCount)}1a`,
+                }}
+              >
+                {activeEntry.justSnapCount}장
+                {activeEntry.justWindowPercent !== undefined &&
+                activeEntry.justWindowMs !== undefined
+                  ? ` (${formatJustTierWindow(activeEntry.justWindowPercent, activeEntry.justWindowMs)})`
+                  : ''}
+              </span>
+            )}
             <strong style={{ color: '#f8fafc' }}>
-              {activeEntry.kind === 'base'
-                ? '기준 1위'
+              {activeEntry.kind === 'base' ||
+              activeEntry.kind === 'zero-base' ||
+              activeEntry.kind === 'snap-base'
+                ? activeEntry.label
                 : activeEntry.pareto
                 ? `#${paretoIndexMap.get(activeEntry.id)} ${activeEntry.label}`
                 : activeEntry.nonParetoReason === 'unreachable'
                 ? `[역전 불가] ${activeEntry.label}`
                 : `[지배됨] ${activeEntry.label}`}
             </strong>
-            {activeEntry.kind !== 'base' &&
-              activeEntry.rankTier &&
-              activeEntry.rankTier !== 'base' && (
-                <span
-                  className="badge badge--rank-tier tabular"
-                  style={{
-                    color: RANK_TIER_META[activeEntry.rankTier].color,
-                    background: RANK_TIER_META[activeEntry.rankTier].bg,
-                    borderColor: RANK_TIER_META[activeEntry.rankTier].border,
-                  }}
-                >
-                  {RANK_TIER_META[activeEntry.rankTier].label}
-                </span>
-              )}
+            {activeEntry.kind === 'zero-base' && (
+              <span className="badge badge--changed">절대선 기준 (0%)</span>
+            )}
+            {showInspectorRankTier && activeEntry.rankTier && activeEntry.rankTier !== 'base' && (
+              <span
+                className="badge badge--rank-tier tabular"
+                style={{
+                  color: RANK_TIER_META[activeEntry.rankTier].color,
+                  background: RANK_TIER_META[activeEntry.rankTier].bg,
+                  borderColor: RANK_TIER_META[activeEntry.rankTier].border,
+                }}
+              >
+                {RANK_TIER_META[activeEntry.rankTier].label}
+              </span>
+            )}
             <span style={{ color: 'var(--text-dim)' }}>
               총점 <strong style={{ color: '#f1f5f9' }}>{fmtInt(activeEntry.score)}</strong>
-              {activeEntry.kind !== 'base' && (
+              {!isInspectorRefBase && (
                 <span
                   className={
                     activeEntry.scoreDelta >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'
@@ -1369,7 +1713,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
               <strong style={{ color: missionColor }}>
                 {fmtMetric(mission, activeEntry.sectionMetric)}
               </strong>
-              {activeEntry.kind !== 'base' && (
+              {!isInspectorRefBase && (
                 <span
                   className={
                     activeEntry.sectionMetricGainPercent >= 0
@@ -1407,7 +1751,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                 >
                   {activeEntry.kind === 'base' ? (
                     <>
-                      <RotateCcw size={11} /> 기준 1위로 복귀
+                      <RotateCcw size={11} /> {hasZeroRef ? '1장 기준 1위로 복귀' : '기준 1위로 복귀'}
                     </>
                   ) : (
                     <>
@@ -1425,7 +1769,8 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

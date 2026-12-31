@@ -2,6 +2,7 @@ import type {
   BandId,
   BoxSnap,
   HaneokaCatalog,
+  JustSnapTierInfo,
   JustWindowMode,
   RuleSettings,
 } from '../types';
@@ -193,6 +194,67 @@ export function getJustWindowSnapCandidates(
   return out;
 }
 
+export function formatJustMs(ms: number): string {
+  const rounded = Math.round(ms * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+export function formatJustTierWindow(percent: number, ms: number): string {
+  return `+${Math.round(percent)}% · ±${formatJustMs(ms)}ms`;
+}
+
+export function formatJustTierLabel(tier: {
+  snapCount: number;
+  percent: number;
+  minimumMs: number;
+}): string {
+  return `${tier.snapCount}장 (${formatJustTierWindow(tier.percent, tier.minimumMs)})`;
+}
+
+/**
+ * Returns the passive steady (Rank 5) JUST snap-count tiers for a band:
+ * - When >= 1 steady JUST snap is available (respecting `noSnaps` & `excludedSnaps`):
+ *   `1장 .. min(5, steadyCount)장` (1장 is the Stage-1 anchor & 4->1 cutoff base).
+ * - When 0 steady JUST snaps are available: `[0장]` fallback so the rule still solves cleanly.
+ */
+export function getSteadyJustSnapTiers(
+  catalog: HaneokaCatalog | null,
+  bandId: BandId,
+  snaps: BoxSnap[],
+  settings: Pick<RuleSettings, 'unknownPolicy' | 'scope' | 'noSnaps' | 'excludedSnaps'>
+): JustSnapTierInfo[] {
+  const baseMs = getBaseJustMs(catalog);
+  if (!catalog || settings.noSnaps) {
+    return [{ snapCount: 0, percent: 0, minimumMs: baseMs }];
+  }
+  const excludedSet = new Set(settings.excludedSnaps || []);
+  const usableSnaps = excludedSet.size > 0 ? snaps.filter((s) => !excludedSet.has(s.key)) : snaps;
+  const unknownPolicy = settings.scope === 'theoretical' ? 'max' : settings.unknownPolicy;
+  const steadyCandidates = getJustWindowSnapCandidates(
+    catalog,
+    bandId,
+    usableSnaps,
+    unknownPolicy
+  ).filter((s) => s.isSteady);
+
+  const maxCount = Math.min(5, steadyCandidates.length);
+  if (maxCount === 0) {
+    return [{ snapCount: 0, percent: 0, minimumMs: baseMs }];
+  }
+
+  const tiers: JustSnapTierInfo[] = [];
+  let sumPercent = 0;
+  for (let cnt = 1; cnt <= maxCount; cnt++) {
+    sumPercent += steadyCandidates[cnt - 1].bonusPercent;
+    tiers.push({
+      snapCount: cnt,
+      percent: sumPercent,
+      minimumMs: baseMs * (1 + sumPercent / 100),
+    });
+  }
+  return tiers;
+}
+
 /**
  * Resolves a rule's JUST window setting (snaps / percent / ms) into exact +% and ±ms
  * for Haneoka's engine request AND live UI display.
@@ -204,8 +266,15 @@ export function resolveJustWindow(
   snaps: BoxSnap[]
 ): ResolvedJustWindow {
   const baseMs = getBaseJustMs(catalog);
+  const excludedSet = new Set(settings.excludedSnaps || []);
+  const usableSnaps = settings.noSnaps
+    ? []
+    : excludedSet.size > 0
+    ? snaps.filter((s) => !excludedSet.has(s.key))
+    : snaps;
+  const unknownPolicy = settings.scope === 'theoretical' ? 'max' : settings.unknownPolicy;
   const allCandidates = catalog
-    ? getJustWindowSnapCandidates(catalog, bandId, snaps, settings.unknownPolicy)
+    ? getJustWindowSnapCandidates(catalog, bandId, usableSnaps, unknownPolicy)
     : [];
   const steadyCandidates = allCandidates.filter((s) => s.isSteady);
 
