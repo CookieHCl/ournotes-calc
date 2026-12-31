@@ -26,6 +26,7 @@ import { RuleSettingsModal } from './components/RuleSettingsModal';
 import { arenaEnginePool, getHardwareThreads, getRecommendedWorkers } from './engine/enginePool';
 import {
   buildTheoreticalBox,
+  compactBoxChanges,
   discoverLatestEngine,
   fetchCatalog,
   getBandExpertSongs,
@@ -151,13 +152,34 @@ function saveRuleSettings(server: ServerId, map: Record<RuleId, RuleSettings>) {
   }
 }
 
-function loadRuleSettingsTimes(server: ServerId): Partial<Record<RuleId, number>> {
+function loadRuleSettingsTimes(
+  server: ServerId,
+  loadedSettings?: Record<RuleId, RuleSettings>
+): Partial<Record<RuleId, number>> {
+  let times: Partial<Record<RuleId, number>> = {};
   try {
     const raw = localStorage.getItem(LS_SETTINGS_TIMES_PREFIX + server);
-    return raw ? (JSON.parse(raw) as Partial<Record<RuleId, number>>) : {};
+    if (raw) times = JSON.parse(raw) as Partial<Record<RuleId, number>>;
   } catch {
-    return {};
+    times = {};
   }
+  if (loadedSettings) {
+    const defaults = createAllDefaultRuleSettings();
+    for (const bandId of BAND_IDS) {
+      for (const m of MISSION_ORDER) {
+        const rid = makeRuleId(bandId, m.key);
+        if (
+          times[rid] === undefined &&
+          JSON.stringify(loadedSettings[rid]) !== JSON.stringify(defaults[rid])
+        ) {
+          // Legacy pre-timestamp customized rule: seed to 1ms so it beats untouched remote defaults (0)
+          // while any real Date.now() edit supersedes it cleanly.
+          times[rid] = 1;
+        }
+      }
+    }
+  }
+  return times;
 }
 
 function saveRuleSettingsTimes(server: ServerId, map: Partial<Record<RuleId, number>>) {
@@ -201,7 +223,7 @@ export default function App() {
     loadSavedRuleSettings(server)
   );
   const [ruleSettingsTimes, setRuleSettingsTimes] = useState<Partial<Record<RuleId, number>>>(() =>
-    loadRuleSettingsTimes(server)
+    loadRuleSettingsTimes(server, ruleSettings)
   );
 
   // Per-rule results & pending change reasons
@@ -219,7 +241,17 @@ export default function App() {
   const ghShaRef = useRef<string | null>(null);
   const ghPushTimerRef = useRef<number | null>(null);
 
-  // Always-fresh refs for safe debounced cloud sync
+  // Always-fresh refs & single-flight sync coordination refs
+  const serverRef = useRef(server);
+  serverRef.current = server;
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+  const catalogRef = useRef(catalog);
+  catalogRef.current = catalog;
+  const boxRef = useRef(box);
+  boxRef.current = box;
+  const hasUserBoxRef = useRef(hasUserBox);
+  hasUserBoxRef.current = hasUserBox;
   const ruleSettingsRef = useRef(ruleSettings);
   ruleSettingsRef.current = ruleSettings;
   const ruleSettingsTimesRef = useRef(ruleSettingsTimes);
@@ -228,6 +260,23 @@ export default function App() {
   resultsRef.current = results;
   const ghConfigRef = useRef(ghConfig);
   ghConfigRef.current = ghConfig;
+
+  // GitHub sync serialization & stale-response protection
+  const ghEpochRef = useRef(0);
+  const ghMutationSeqRef = useRef(0);
+  const ghPushedSeqRef = useRef(0);
+  const ghOpInFlightRef = useRef<'none' | 'pull' | 'push'>('none');
+  const ghOpPromiseRef = useRef<Promise<void> | null>(null);
+  const ghWantPushRef = useRef<{ silent: boolean; keepalive?: boolean } | null>(null);
+  const ghWantPullRef = useRef<{ silent: boolean } | null>(null);
+
+  // Haneoka sync serialization & stale-pull protection
+  const haneokaEpochRef = useRef(0);
+  const boxMutationSeqRef = useRef(0);
+  const haneokaOpInFlightRef = useRef<'none' | 'pull' | 'push'>('none');
+  const haneokaOpPromiseRef = useRef<Promise<void> | null>(null);
+  const haneokaWantPushRef = useRef<{ keepalive?: boolean } | null>(null);
+  const haneokaWantPullRef = useRef<{ silent: boolean } | null>(null);
 
   const isGhConfigured = Boolean(normalizeRepoSlug(ghConfig.repo) && ghConfig.token.trim());
 
@@ -304,39 +353,146 @@ export default function App() {
     if (choice.outcome === 'accepted') setInstallPrompt(null);
   };
 
-  // Switch server persistence
+  // Switch server persistence (flushes pending edits for the outgoing server & isolates async epochs)
   const handleServerChange = (next: ServerId) => {
     if (next === server) return;
     batchAbortRef.current?.abort();
+
+    // Cancel pending timers for the outgoing server and fire detached best-effort flushes
+    const prevServer = serverRef.current;
+    const prevToken = tokenRef.current.trim();
+    const prevPendingBox = compactBoxChanges(pendingChangesRef.current);
+    const hadPendingGhTimer = ghPushTimerRef.current !== null;
+    const hadUnsyncedGh =
+      hadPendingGhTimer ||
+      ghWantPushRef.current !== null ||
+      ghMutationSeqRef.current > ghPushedSeqRef.current;
+
+    if (pushTimerRef.current !== null) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
+    if (ghPushTimerRef.current !== null) {
+      window.clearTimeout(ghPushTimerRef.current);
+      ghPushTimerRef.current = null;
+    }
+
+    if (prevToken && prevPendingBox.length > 0) {
+      const priorHaneokaOp = haneokaOpPromiseRef.current;
+      const sendDetached = () =>
+        pushTeamChanges(prevServer, prevToken, prevPendingBox, undefined, { keepalive: true }).catch(
+          () => {}
+        );
+      if (priorHaneokaOp) {
+        void priorHaneokaOp.finally(sendDetached);
+      } else {
+        void sendDetached();
+      }
+    }
+
+    const prevGhCfg = ghConfigRef.current;
+    if (
+      hadUnsyncedGh &&
+      normalizeRepoSlug(prevGhCfg.repo) &&
+      prevGhCfg.token.trim()
+    ) {
+      const prevPayload: CloudSyncPayload = {
+        schema: 'ournotes-calc-sync-v1',
+        server: prevServer,
+        updatedAt: Date.now(),
+        ruleSettings: ruleSettingsRef.current,
+        ruleSettingsUpdatedAt: ruleSettingsTimesRef.current,
+        results: compactResultsForCloud(resultsRef.current),
+      };
+      const prevSha = ghShaRef.current;
+      const priorGhOp = ghOpPromiseRef.current;
+      const sendDetachedGh = () =>
+        pushGitHubSync(prevGhCfg, prevPayload, prevSha, undefined, { keepalive: true }).catch(
+          () => {}
+        );
+      if (priorGhOp) {
+        void priorGhOp.finally(sendDetachedGh);
+      } else {
+        void sendDetachedGh();
+      }
+    }
+
+    // Bump async epochs so in-flight responses for the previous server never overwrite the new server
+    haneokaEpochRef.current += 1;
+    ghEpochRef.current += 1;
+    haneokaOpInFlightRef.current = 'none';
+    haneokaOpPromiseRef.current = null;
+    haneokaWantPushRef.current = null;
+    haneokaWantPullRef.current = null;
+    boxMutationSeqRef.current = 0;
+
+    ghOpInFlightRef.current = 'none';
+    ghOpPromiseRef.current = null;
+    ghWantPushRef.current = null;
+    ghWantPullRef.current = null;
+    ghMutationSeqRef.current = 0;
+    ghPushedSeqRef.current = 0;
+    ghShaRef.current = null;
+
+    const nextToken = localStorage.getItem(LS_TOKEN_PREFIX + next) ?? '';
+    const nextSettings = loadSavedRuleSettings(next);
+    const nextTimes = loadRuleSettingsTimes(next, nextSettings);
+
+    serverRef.current = next;
+    tokenRef.current = nextToken;
+    catalogRef.current = null;
+    boxRef.current = null;
+    hasUserBoxRef.current = false;
+    ruleSettingsRef.current = nextSettings;
+    ruleSettingsTimesRef.current = nextTimes;
+    resultsRef.current = {};
+    pendingChangesRef.current = [];
+
     localStorage.setItem(LS_SERVER, next);
     setServer(next);
     setAttrOverride(null);
-    setToken(localStorage.getItem(LS_TOKEN_PREFIX + next) ?? '');
-    setRuleSettings(loadSavedRuleSettings(next));
-    setRuleSettingsTimes(loadRuleSettingsTimes(next));
-    ghShaRef.current = null;
+    setToken(nextToken);
+    setRuleSettings(nextSettings);
+    setRuleSettingsTimes(nextTimes);
     setResults({});
     setPendingReasons({});
     setCatalog(null);
     setBox(null);
     setHasUserBox(false);
     setPendingChanges([]);
-    pendingChangesRef.current = [];
+    setSyncBusy(false);
+    setGhBusy(false);
   };
 
   const handleTokenChange = (next: string) => {
+    haneokaEpochRef.current += 1;
+    haneokaOpInFlightRef.current = 'none';
+    haneokaOpPromiseRef.current = null;
+    haneokaWantPushRef.current = null;
+    haneokaWantPullRef.current = null;
+    setSyncBusy(false);
+    tokenRef.current = next;
     setToken(next);
-    localStorage.setItem(LS_TOKEN_PREFIX + server, next);
+    localStorage.setItem(LS_TOKEN_PREFIX + serverRef.current, next);
   };
 
   const handleGhConfigChange = (patch: Partial<GitHubSyncConfig>) => {
-    setGhConfig((prev) => {
-      const next = { ...prev, ...patch };
-      localStorage.setItem(LS_GH_REPO, next.repo);
-      localStorage.setItem(LS_GH_TOKEN, next.token);
-      return next;
-    });
+    if (ghPushTimerRef.current !== null) {
+      window.clearTimeout(ghPushTimerRef.current);
+      ghPushTimerRef.current = null;
+    }
+    ghEpochRef.current += 1;
+    ghOpInFlightRef.current = 'none';
+    ghOpPromiseRef.current = null;
+    ghWantPushRef.current = null;
+    ghWantPullRef.current = null;
     ghShaRef.current = null;
+    setGhBusy(false);
+    const next = { ...ghConfigRef.current, ...patch };
+    ghConfigRef.current = next;
+    localStorage.setItem(LS_GH_REPO, next.repo);
+    localStorage.setItem(LS_GH_TOKEN, next.token);
+    setGhConfig(next);
     setGhVerifiedPrivate(null);
   };
 
@@ -391,6 +547,7 @@ export default function App() {
         if (cancelled) return;
 
         if (mf) setManifest(mf);
+        catalogRef.current = cat;
         setCatalog(cat);
         setBootMsg('');
 
@@ -424,14 +581,20 @@ export default function App() {
               growthStageText: v.growthStatus === 'running' ? undefined : v.growthStageText,
             };
           }
+          resultsRef.current = cleaned;
           setResults(cleaned);
         }
 
         if (savedBox && (savedBox.members.length > 0 || savedBox.revision > 0)) {
+          boxRef.current = savedBox;
           setBox(savedBox);
+          hasUserBoxRef.current = true;
           setHasUserBox(true);
         } else {
-          setBox(buildTheoreticalBox(cat, server));
+          const theo = buildTheoreticalBox(cat, server);
+          boxRef.current = theo;
+          setBox(theo);
+          hasUserBoxRef.current = false;
           setHasUserBox(false);
         }
 
@@ -481,229 +644,529 @@ export default function App() {
   const effectiveMusicType = attrOverride ?? activeArena?.musicType ?? 99;
   const musicTypeMeta = MUSIC_TYPE_META[effectiveMusicType] ?? MUSIC_TYPE_META[99];
 
-  // Pull from Haneoka API Token (detecting changed bands for diff reason)
-  const handlePullFromHaneoka = useCallback(
-    async (silent = false) => {
-      const cleanToken = token.trim();
-      if (!cleanToken || !catalog) return;
-      setSyncBusy(true);
-      if (!silent) setSyncStatus('Haneoka 계정에서 최신 박스 가져오는 중…');
-      try {
-        const fresh = await pullTeamData(server, cleanToken);
-        setBox((prev) => {
-          if (prev && hasUserBox && prev.revision !== fresh.revision) {
-            // Detect which bands changed so we tag affected rules with reason='sync'
-            const prevSnapsSig = JSON.stringify(prev.snaps);
-            const nextSnapsSig = JSON.stringify(fresh.snaps);
-            const prevPlayerSig = JSON.stringify(prev.player);
-            const nextPlayerSig = JSON.stringify(fresh.player);
-            const globalChanged = prevSnapsSig !== nextSnapsSig || prevPlayerSig !== nextPlayerSig;
+  // Mutual-recursion runner refs for serialized Haneoka & GitHub sync queues
+  const pullHaneokaRunnerRef = useRef<(silent?: boolean) => Promise<void>>(async () => {});
+  const pushHaneokaRunnerRef = useRef<(opts?: { keepalive?: boolean }) => Promise<void>>(
+    async () => {}
+  );
+  const pullGitHubRunnerRef = useRef<(silent?: boolean) => Promise<void>>(async () => {});
+  const pushGitHubRunnerRef = useRef<
+    (silent?: boolean, opts?: { keepalive?: boolean }) => Promise<void>
+  >(async () => {});
 
-            setPendingReasons((rPrev) => {
-              const nextReasons = { ...rPrev };
-              for (const bid of BAND_IDS) {
-                const pm = JSON.stringify(
-                  prev.members.filter((m) => catalog.members[String(m.cardId)]?.bandId === bid)
-                );
-                const nm = JSON.stringify(
-                  fresh.members.filter((m) => catalog.members[String(m.cardId)]?.bandId === bid)
-                );
-                if (globalChanged || pm !== nm) {
-                  for (const m of MISSION_ORDER) {
-                    nextReasons[makeRuleId(bid, m.key)] = 'sync';
-                  }
+  // Pull from Haneoka API Token (serialized with push & guarded against overwriting in-flight local edits)
+  const handlePullFromHaneoka = useCallback(async (silent = false) => {
+    const cleanToken = tokenRef.current.trim();
+    const cat = catalogRef.current;
+    if (!cleanToken || !cat) return;
+
+    // Never overwrite unsaved local edits with a stale server pull
+    if (pendingChangesRef.current.length > 0) {
+      if (silent) {
+        if (haneokaOpInFlightRef.current === 'none' && pushTimerRef.current === null) {
+          void pushHaneokaRunnerRef.current();
+        }
+        return;
+      }
+      // Manual pull: push pending local edits first, then pull fresh state
+      haneokaWantPullRef.current = { silent: false };
+      if (haneokaOpInFlightRef.current === 'none') {
+        void pushHaneokaRunnerRef.current();
+      }
+      return;
+    }
+
+    if (haneokaOpInFlightRef.current === 'push') {
+      haneokaWantPullRef.current = silent
+        ? (haneokaWantPullRef.current ?? { silent: true })
+        : { silent: false };
+      return;
+    }
+    if (haneokaOpInFlightRef.current === 'pull') {
+      return;
+    }
+
+    const targetServer = serverRef.current;
+    const opEpoch = haneokaEpochRef.current;
+    const pullStartSeq = boxMutationSeqRef.current;
+
+    haneokaOpInFlightRef.current = 'pull';
+    setSyncBusy(true);
+    if (!silent) setSyncStatus('Haneoka 계정에서 최신 박스 가져오는 중…');
+
+    let op: Promise<void> | null = null;
+    op = (async () => {
+      try {
+        const fresh = await pullTeamData(targetServer, cleanToken);
+        if (haneokaEpochRef.current !== opEpoch || serverRef.current !== targetServer) return;
+
+        // Local edits occurred while GET was in flight -> discard stale snapshot so edits are never wiped
+        if (
+          boxMutationSeqRef.current !== pullStartSeq ||
+          pendingChangesRef.current.length > 0
+        ) {
+          if (!silent) {
+            setSyncStatus('편집 중인 변경사항이 있어 먼저 반영합니다…');
+          }
+          return;
+        }
+
+        const prev = boxRef.current;
+        const currentCat = catalogRef.current;
+        if (prev && hasUserBoxRef.current && prev.revision !== fresh.revision && currentCat) {
+          // Detect which bands changed so we tag affected rules with reason='sync'
+          const prevSnapsSig = JSON.stringify(prev.snaps);
+          const nextSnapsSig = JSON.stringify(fresh.snaps);
+          const prevPlayerSig = JSON.stringify(prev.player);
+          const nextPlayerSig = JSON.stringify(fresh.player);
+          const globalChanged = prevSnapsSig !== nextSnapsSig || prevPlayerSig !== nextPlayerSig;
+
+          setPendingReasons((rPrev) => {
+            const nextReasons = { ...rPrev };
+            for (const bid of BAND_IDS) {
+              const pm = JSON.stringify(
+                prev.members.filter((m) => currentCat.members[String(m.cardId)]?.bandId === bid)
+              );
+              const nm = JSON.stringify(
+                fresh.members.filter((m) => currentCat.members[String(m.cardId)]?.bandId === bid)
+              );
+              if (globalChanged || pm !== nm) {
+                for (const m of MISSION_ORDER) {
+                  nextReasons[makeRuleId(bid, m.key)] = 'sync';
                 }
               }
-              return nextReasons;
-            });
-          }
-          return fresh;
-        });
+            }
+            return nextReasons;
+          });
+        }
+
+        boxRef.current = fresh;
+        hasUserBoxRef.current = true;
+        setBox(fresh);
         setHasUserBox(true);
-        await idbSet('kv', `box:${server}`, fresh);
+        await idbSet('kv', `box:${targetServer}`, fresh);
+        if (haneokaEpochRef.current !== opEpoch || serverRef.current !== targetServer) return;
         setSyncStatus(
           `동기화 완료 (Rev #${fresh.revision} · ${new Date().toLocaleTimeString('ko-KR')})`
         );
       } catch (err) {
-        setSyncStatus(err instanceof Error ? err.message : String(err));
+        if (haneokaEpochRef.current === opEpoch) {
+          setSyncStatus(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setSyncBusy(false);
-      }
-    },
-    [token, catalog, server, hasUserBox]
-  );
+        if (haneokaEpochRef.current === opEpoch) {
+          haneokaOpInFlightRef.current = 'none';
+          if (haneokaOpPromiseRef.current === op) haneokaOpPromiseRef.current = null;
+          setSyncBusy(false);
 
-  // ===== Private GitHub Repo Bidirectional Sync (15 settings + computed decks) =====
+          if (
+            pendingChangesRef.current.length > 0 &&
+            (haneokaWantPushRef.current !== null || pushTimerRef.current === null)
+          ) {
+            const req = haneokaWantPushRef.current;
+            haneokaWantPushRef.current = null;
+            void pushHaneokaRunnerRef.current(req ?? undefined);
+          }
+        }
+      }
+    })();
+
+    haneokaOpPromiseRef.current = op;
+    await op;
+  }, []);
+
+  // ===== Private GitHub Repo Bidirectional Sync (single-flight serialized queue) =====
   const handleVerifyGitHub = useCallback(async () => {
     const cfg = ghConfigRef.current;
+    const opEpoch = ghEpochRef.current;
     setGhBusy(true);
     setGhStatus('Private 저장소 연결 확인 중…');
     try {
       const res = await verifyGitHubRepo(cfg);
+      if (ghEpochRef.current !== opEpoch) return;
       setGhVerifiedPrivate(res.isPrivate);
       setGhStatus(res.message);
     } catch (err) {
+      if (ghEpochRef.current !== opEpoch) return;
       setGhVerifiedPrivate(null);
       setGhStatus(err instanceof Error ? err.message : String(err));
     } finally {
-      setGhBusy(false);
+      if (ghEpochRef.current === opEpoch && ghOpInFlightRef.current === 'none') {
+        setGhBusy(false);
+      }
     }
   }, []);
+
+  const applyRemoteGitHubMerge = useCallback(
+    async (
+      targetServer: ServerId,
+      opEpoch: number,
+      remotePayload: CloudSyncPayload
+    ): Promise<boolean> => {
+      const merged = mergeCloudPayload(
+        {
+          server: targetServer,
+          ruleSettings: ruleSettingsRef.current,
+          ruleSettingsUpdatedAt: ruleSettingsTimesRef.current,
+          results: resultsRef.current,
+        },
+        remotePayload
+      );
+      if (ghEpochRef.current !== opEpoch || serverRef.current !== targetServer) return false;
+      if (!merged.changedFromRemote) return false;
+
+      ruleSettingsRef.current = merged.ruleSettings;
+      ruleSettingsTimesRef.current = merged.ruleSettingsUpdatedAt;
+      resultsRef.current = merged.results;
+      setRuleSettings(merged.ruleSettings);
+      setRuleSettingsTimes(merged.ruleSettingsUpdatedAt);
+      setResults(merged.results);
+      saveRuleSettings(targetServer, merged.ruleSettings);
+      saveRuleSettingsTimes(targetServer, merged.ruleSettingsUpdatedAt);
+      await persistResults(targetServer, merged.results);
+      return true;
+    },
+    [persistResults]
+  );
 
   const handlePullGitHub = useCallback(
     async (silent = false) => {
       const cfg = ghConfigRef.current;
       if (!normalizeRepoSlug(cfg.repo) || !cfg.token.trim()) return;
+
+      if (ghOpInFlightRef.current !== 'none') {
+        if (!silent) {
+          ghWantPullRef.current = { silent: false };
+        } else if (ghOpInFlightRef.current === 'push' && ghWantPullRef.current === null) {
+          ghWantPullRef.current = { silent: true };
+        }
+        return;
+      }
+
+      // Skip silent focus-pull while local changes are waiting in debounce so we don't race
+      if (silent && ghPushTimerRef.current !== null) {
+        return;
+      }
+
+      const targetServer = serverRef.current;
+      const opEpoch = ghEpochRef.current;
+
+      ghOpInFlightRef.current = 'pull';
       setGhBusy(true);
       if (!silent) setGhStatus('Private 저장소에서 15규칙 설정·덱 결과 가져오는 중…');
-      try {
-        const remote = await pullGitHubSync(cfg, server);
-        ghShaRef.current = remote.sha;
-        if (!remote.exists || !remote.payload) {
+
+      let op: Promise<void> | null = null;
+      op = (async () => {
+        try {
+          const remote = await pullGitHubSync(cfg, targetServer);
+          if (ghEpochRef.current !== opEpoch || serverRef.current !== targetServer) return;
+          ghShaRef.current = remote.sha;
+          if (!remote.exists) {
+            setGhStatus(
+              `원격 파일(sync-${targetServer}.json)이 아직 없습니다. 설정을 변경하거나 [지금 올리기]를 누르면 자동 생성됩니다.`
+            );
+            return;
+          }
+          const changed = await applyRemoteGitHubMerge(targetServer, opEpoch, remote.payload);
+          if (ghEpochRef.current !== opEpoch || serverRef.current !== targetServer) return;
           setGhStatus(
-            `원격 파일(sync-${server}.json)이 아직 없습니다. 설정을 변경하거나 [지금 올리기]를 누르면 자동 생성됩니다.`
+            `클라우드 동기화 완료 (${changed ? '최신 변경 반영' : '이미 최신'} · ${new Date().toLocaleTimeString('ko-KR')})`
           );
-          return;
+        } catch (err) {
+          if (ghEpochRef.current === opEpoch) {
+            setGhStatus(err instanceof Error ? err.message : String(err));
+          }
+        } finally {
+          if (ghEpochRef.current === opEpoch) {
+            ghOpInFlightRef.current = 'none';
+            if (ghOpPromiseRef.current === op) ghOpPromiseRef.current = null;
+            setGhBusy(false);
+
+            if (ghWantPushRef.current !== null) {
+              const req = ghWantPushRef.current;
+              ghWantPushRef.current = null;
+              void pushGitHubRunnerRef.current(req.silent, { keepalive: req.keepalive });
+            }
+          }
         }
-        const merged = mergeCloudPayload(
-          {
-            server,
-            ruleSettings: ruleSettingsRef.current,
-            ruleSettingsUpdatedAt: ruleSettingsTimesRef.current,
-            results: resultsRef.current,
-          },
-          remote.payload
-        );
-        if (merged.changedFromRemote) {
-          ruleSettingsRef.current = merged.ruleSettings;
-          ruleSettingsTimesRef.current = merged.ruleSettingsUpdatedAt;
-          resultsRef.current = merged.results;
-          setRuleSettings(merged.ruleSettings);
-          setRuleSettingsTimes(merged.ruleSettingsUpdatedAt);
-          setResults(merged.results);
-          saveRuleSettings(server, merged.ruleSettings);
-          saveRuleSettingsTimes(server, merged.ruleSettingsUpdatedAt);
-          await persistResults(server, merged.results);
-        }
-        setGhStatus(
-          `클라우드 동기화 완료 (${merged.changedFromRemote ? '최신 변경 반영' : '이미 최신'} · ${new Date().toLocaleTimeString('ko-KR')})`
-        );
-      } catch (err) {
-        setGhStatus(err instanceof Error ? err.message : String(err));
-      } finally {
-        setGhBusy(false);
-      }
+      })();
+
+      ghOpPromiseRef.current = op;
+      await op;
     },
-    [server, persistResults]
+    [applyRemoteGitHubMerge]
   );
 
   const handlePushGitHub = useCallback(
-    async (silent = false) => {
+    async (silent = false, options?: { keepalive?: boolean }) => {
       const cfg = ghConfigRef.current;
       if (!normalizeRepoSlug(cfg.repo) || !cfg.token.trim()) return;
+
+      if (ghPushTimerRef.current !== null) {
+        window.clearTimeout(ghPushTimerRef.current);
+        ghPushTimerRef.current = null;
+      }
+
+      if (ghOpInFlightRef.current !== 'none') {
+        const prevWant = ghWantPushRef.current;
+        ghWantPushRef.current = {
+          silent: prevWant ? prevWant.silent && silent : silent,
+          keepalive: Boolean(options?.keepalive || prevWant?.keepalive),
+        };
+        return;
+      }
+
+      const targetServer = serverRef.current;
+      const opEpoch = ghEpochRef.current;
+      const startSeq = ghMutationSeqRef.current;
+
+      ghOpInFlightRef.current = 'push';
       setGhBusy(true);
       if (!silent) setGhStatus('Private 저장소에 15규칙 설정·덱 결과 저장 중…');
-      try {
-        const payload: CloudSyncPayload = {
-          schema: 'ournotes-calc-sync-v1',
-          server,
-          updatedAt: Date.now(),
-          ruleSettings: ruleSettingsRef.current,
-          ruleSettingsUpdatedAt: ruleSettingsTimesRef.current,
-          results: compactResultsForCloud(resultsRef.current),
-        };
-        const { sha, mergedPayload } = await pushGitHubSync(cfg, payload, ghShaRef.current);
-        ghShaRef.current = sha;
-        // Reflect any conflict-merged remote updates locally
-        ruleSettingsRef.current = mergedPayload.ruleSettings;
-        ruleSettingsTimesRef.current = mergedPayload.ruleSettingsUpdatedAt;
-        setRuleSettings(mergedPayload.ruleSettings);
-        setRuleSettingsTimes(mergedPayload.ruleSettingsUpdatedAt);
-        saveRuleSettings(server, mergedPayload.ruleSettings);
-        saveRuleSettingsTimes(server, mergedPayload.ruleSettingsUpdatedAt);
-        setGhStatus(
-          `Private 저장소 자동 저장 완료 (${new Date().toLocaleTimeString('ko-KR')})`
-        );
-      } catch (err) {
-        setGhStatus(err instanceof Error ? err.message : String(err));
-      } finally {
-        setGhBusy(false);
-      }
+
+      let succeeded = false;
+      let op: Promise<void> | null = null;
+      op = (async () => {
+        try {
+          const payload: CloudSyncPayload = {
+            schema: 'ournotes-calc-sync-v1',
+            server: targetServer,
+            updatedAt: Date.now(),
+            ruleSettings: ruleSettingsRef.current,
+            ruleSettingsUpdatedAt: ruleSettingsTimesRef.current,
+            results: compactResultsForCloud(resultsRef.current),
+          };
+          const { sha, remotePayload } = await pushGitHubSync(
+            cfg,
+            payload,
+            ghShaRef.current,
+            undefined,
+            options
+          );
+          if (ghEpochRef.current !== opEpoch || serverRef.current !== targetServer) return;
+
+          succeeded = true;
+          ghShaRef.current = sha;
+          ghPushedSeqRef.current = Math.max(ghPushedSeqRef.current, startSeq);
+
+          // NEVER overwrite live local state with the stale pre-push snapshot!
+          // Only merge if remote data was actually fetched (initial unknown SHA or 409 conflict),
+          // preserving all newer local edits made while this push was in flight.
+          if (remotePayload) {
+            await applyRemoteGitHubMerge(targetServer, opEpoch, remotePayload);
+            if (ghEpochRef.current !== opEpoch || serverRef.current !== targetServer) return;
+          }
+
+          setGhStatus(
+            `Private 저장소 자동 저장 완료 (${new Date().toLocaleTimeString('ko-KR')})`
+          );
+        } catch (err) {
+          if (ghEpochRef.current === opEpoch) {
+            setGhStatus(err instanceof Error ? err.message : String(err));
+          }
+        } finally {
+          if (ghEpochRef.current === opEpoch) {
+            ghOpInFlightRef.current = 'none';
+            if (ghOpPromiseRef.current === op) ghOpPromiseRef.current = null;
+            setGhBusy(false);
+
+            if (succeeded) {
+              const hasNewerMutations = ghMutationSeqRef.current > startSeq;
+              if (ghWantPushRef.current !== null) {
+                const req = ghWantPushRef.current;
+                ghWantPushRef.current = null;
+                void pushGitHubRunnerRef.current(req.silent, { keepalive: req.keepalive });
+              } else if (hasNewerMutations && ghPushTimerRef.current === null) {
+                void pushGitHubRunnerRef.current(true);
+              } else if (ghWantPullRef.current !== null && ghPushTimerRef.current === null) {
+                const pullReq = ghWantPullRef.current;
+                ghWantPullRef.current = null;
+                void pullGitHubRunnerRef.current(pullReq.silent);
+              }
+            } else {
+              // Avoid tight retry loops on persistent auth/network errors
+              ghWantPushRef.current = null;
+              ghWantPullRef.current = null;
+            }
+          }
+        }
+      })();
+
+      ghOpPromiseRef.current = op;
+      await op;
     },
-    [server]
+    [applyRemoteGitHubMerge]
   );
 
-  const scheduleGhPush = useCallback(
-    (delayMs = 1500) => {
-      const cfg = ghConfigRef.current;
-      if (!normalizeRepoSlug(cfg.repo) || !cfg.token.trim()) return;
-      if (ghPushTimerRef.current) window.clearTimeout(ghPushTimerRef.current);
-      ghPushTimerRef.current = window.setTimeout(() => {
-        handlePushGitHub(true);
-      }, delayMs);
-    },
-    [handlePushGitHub]
-  );
-
-  // Auto-pull on initial ready if token exists, and on window visibility focus
-  useEffect(() => {
-    if (!catalog) return;
-    if (token.trim()) handlePullFromHaneoka(true);
-    if (normalizeRepoSlug(ghConfigRef.current.repo) && ghConfigRef.current.token.trim()) {
-      handlePullGitHub(true);
+  const scheduleGhPush = useCallback((delayMs = 1500) => {
+    const cfg = ghConfigRef.current;
+    if (!normalizeRepoSlug(cfg.repo) || !cfg.token.trim()) return;
+    if (ghPushTimerRef.current !== null) {
+      window.clearTimeout(ghPushTimerRef.current);
     }
-  }, [catalog, server]); // eslint-disable-line react-hooks/exhaustive-deps
+    ghPushTimerRef.current = window.setTimeout(() => {
+      ghPushTimerRef.current = null;
+      void pushGitHubRunnerRef.current(true);
+    }, delayMs);
+  }, []);
 
-  useEffect(() => {
-    const onFocus = () => {
-      if (document.visibilityState !== 'visible') return;
-      if (!catalog) return;
-      if (Date.now() - lastFocusPullRef.current < 15_000) return;
-      lastFocusPullRef.current = Date.now();
-      if (token.trim()) handlePullFromHaneoka(true);
-      if (normalizeRepoSlug(ghConfigRef.current.repo) && ghConfigRef.current.token.trim()) {
-        handlePullGitHub(true);
-      }
-    };
-    document.addEventListener('visibilitychange', onFocus);
-    window.addEventListener('focus', onFocus);
-    return () => {
-      document.removeEventListener('visibilitychange', onFocus);
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [token, catalog, handlePullFromHaneoka, handlePullGitHub]);
+  // Push debounced box changes back to Haneoka (single-flight serialized queue)
+  const flushPushChanges = useCallback(async (options?: { keepalive?: boolean }) => {
+    if (pushTimerRef.current !== null) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+    }
 
-  // Push debounced box changes back to Haneoka
-  const flushPushChanges = useCallback(async () => {
-    const cleanToken = token.trim();
-    const queue = pendingChangesRef.current;
-    if (!cleanToken || !queue.length) return;
-    // Deduplicate by key (keep latest value)
-    const dedup = [...new Map(queue.map((c) => [c.key, c])).values()];
+    const cleanToken = tokenRef.current.trim();
+    if (!cleanToken || !pendingChangesRef.current.length) return;
+
+    if (haneokaOpInFlightRef.current !== 'none') {
+      haneokaWantPushRef.current = {
+        keepalive: Boolean(options?.keepalive || haneokaWantPushRef.current?.keepalive),
+      };
+      return;
+    }
+
+    const targetServer = serverRef.current;
+    const opEpoch = haneokaEpochRef.current;
+    const dedup = compactBoxChanges(pendingChangesRef.current);
+    if (!dedup.length) return;
+
     pendingChangesRef.current = [];
     setPendingChanges([]);
+    haneokaOpInFlightRef.current = 'push';
     setSyncBusy(true);
     setSyncStatus(`Haneoka에 변경사항 ${dedup.length}건 동기화 중…`);
-    try {
-      const resp = await pushTeamChanges(server, cleanToken, dedup);
-      setBox((prev) => {
-        if (!prev) return prev;
-        const next = { ...prev, revision: resp.revision || prev.revision + 1 };
-        idbSet('kv', `box:${server}`, next).catch(() => {});
-        return next;
-      });
-      setSyncStatus(
-        `양방향 저장 완료 (Rev #${resp.revision}, ${resp.changed}건 반영 · ${new Date().toLocaleTimeString('ko-KR')})`
-      );
-    } catch (err) {
-      // Restore failed changes so user doesn't lose them
-      pendingChangesRef.current = [...dedup, ...pendingChangesRef.current];
-      setPendingChanges(pendingChangesRef.current);
-      setSyncStatus(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSyncBusy(false);
+
+    let succeeded = false;
+    let op: Promise<void> | null = null;
+    op = (async () => {
+      try {
+        const resp = await pushTeamChanges(targetServer, cleanToken, dedup, undefined, options);
+        if (haneokaEpochRef.current !== opEpoch || serverRef.current !== targetServer) return;
+
+        succeeded = true;
+        if (boxRef.current) {
+          const nextRev = Math.max(
+            boxRef.current.revision,
+            resp.revision || boxRef.current.revision + 1
+          );
+          const nextBox = { ...boxRef.current, revision: nextRev };
+          boxRef.current = nextBox;
+          setBox(nextBox);
+          idbSet('kv', `box:${targetServer}`, nextBox).catch(() => {});
+        }
+        setSyncStatus(
+          `양방향 저장 완료 (Rev #${resp.revision}, ${resp.changed}건 반영 · ${new Date().toLocaleTimeString('ko-KR')})`
+        );
+      } catch (err) {
+        if (haneokaEpochRef.current === opEpoch) {
+          // Prepend failed changes before any newer edits made while POST was in flight, then compact
+          pendingChangesRef.current = compactBoxChanges([...dedup, ...pendingChangesRef.current]);
+          setPendingChanges(pendingChangesRef.current);
+          setSyncStatus(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (haneokaEpochRef.current === opEpoch) {
+          haneokaOpInFlightRef.current = 'none';
+          if (haneokaOpPromiseRef.current === op) haneokaOpPromiseRef.current = null;
+          setSyncBusy(false);
+
+          if (succeeded) {
+            if (
+              pendingChangesRef.current.length > 0 &&
+              (haneokaWantPushRef.current !== null || pushTimerRef.current === null)
+            ) {
+              const req = haneokaWantPushRef.current;
+              haneokaWantPushRef.current = null;
+              void pushHaneokaRunnerRef.current(req ?? undefined);
+            } else if (
+              pendingChangesRef.current.length === 0 &&
+              haneokaWantPullRef.current !== null
+            ) {
+              const pullReq = haneokaWantPullRef.current;
+              haneokaWantPullRef.current = null;
+              void pullHaneokaRunnerRef.current(pullReq.silent);
+            }
+          } else {
+            // Stop draining on error so failed pushes don't tight-loop or get wiped by a queued pull
+            haneokaWantPushRef.current = null;
+            haneokaWantPullRef.current = null;
+          }
+        }
+      }
+    })();
+
+    haneokaOpPromiseRef.current = op;
+    await op;
+  }, []);
+
+  pullHaneokaRunnerRef.current = handlePullFromHaneoka;
+  pushHaneokaRunnerRef.current = flushPushChanges;
+  pullGitHubRunnerRef.current = handlePullGitHub;
+  pushGitHubRunnerRef.current = handlePushGitHub;
+
+  // Auto-pull on initial ready if token exists
+  useEffect(() => {
+    if (!catalog) return;
+    if (tokenRef.current.trim()) void handlePullFromHaneoka(true);
+    if (normalizeRepoSlug(ghConfigRef.current.repo) && ghConfigRef.current.token.trim()) {
+      void handlePullGitHub(true);
     }
-  }, [token, server]);
+  }, [catalog, server, handlePullFromHaneoka, handlePullGitHub]);
+
+  // Flush pending debounced edits on tab hide/close, and auto-pull on focus return
+  useEffect(() => {
+    const flushPendingOnLeave = () => {
+      if (pushTimerRef.current !== null && pendingChangesRef.current.length > 0) {
+        void pushHaneokaRunnerRef.current({ keepalive: true });
+      }
+      if (ghPushTimerRef.current !== null) {
+        void pushGitHubRunnerRef.current(true, { keepalive: true });
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingOnLeave();
+        return;
+      }
+      if (document.visibilityState !== 'visible' || !catalogRef.current) return;
+      if (Date.now() - lastFocusPullRef.current < 15_000) return;
+      lastFocusPullRef.current = Date.now();
+      if (tokenRef.current.trim()) void pullHaneokaRunnerRef.current(true);
+      if (normalizeRepoSlug(ghConfigRef.current.repo) && ghConfigRef.current.token.trim()) {
+        void pullGitHubRunnerRef.current(true);
+      }
+    };
+
+    const onFocus = () => {
+      if (document.visibilityState !== 'visible' || !catalogRef.current) return;
+      if (Date.now() - lastFocusPullRef.current < 15_000) return;
+      lastFocusPullRef.current = Date.now();
+      if (tokenRef.current.trim()) void pullHaneokaRunnerRef.current(true);
+      if (normalizeRepoSlug(ghConfigRef.current.repo) && ghConfigRef.current.token.trim()) {
+        void pullGitHubRunnerRef.current(true);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('pagehide', flushPendingOnLeave);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('pagehide', flushPendingOnLeave);
+    };
+  }, []);
+
+  // Clean up timers on unmount
+  useEffect(() => {
+    return () => {
+      if (pushTimerRef.current !== null) window.clearTimeout(pushTimerRef.current);
+      if (ghPushTimerRef.current !== null) window.clearTimeout(ghPushTimerRef.current);
+    };
+  }, []);
 
   const handleApplyBoxEdits = useCallback(
     (
@@ -711,13 +1174,16 @@ export default function App() {
       changes: BoxChangeEntry[],
       affectedBand: BandId | 'all'
     ) => {
-      setBox((prev) => {
-        if (!prev) return prev;
-        const next = updater(prev);
-        idbSet('kv', `box:${server}`, next).catch(() => {});
-        return next;
-      });
+      const prevBox = boxRef.current;
+      if (!prevBox) return;
+      const targetServer = serverRef.current;
+      const nextBox = updater(prevBox);
+      boxRef.current = nextBox;
+      hasUserBoxRef.current = true;
+      boxMutationSeqRef.current += 1;
+      setBox(nextBox);
       setHasUserBox(true);
+      idbSet('kv', `box:${targetServer}`, nextBox).catch(() => {});
 
       // Mark only affected rules as box-edit dirty
       setPendingReasons((prev) => {
@@ -731,16 +1197,17 @@ export default function App() {
         return next;
       });
 
-      if (token.trim()) {
-        pendingChangesRef.current = [...pendingChangesRef.current, ...changes];
+      if (tokenRef.current.trim()) {
+        pendingChangesRef.current = compactBoxChanges([...pendingChangesRef.current, ...changes]);
         setPendingChanges(pendingChangesRef.current);
-        if (pushTimerRef.current) window.clearTimeout(pushTimerRef.current);
+        if (pushTimerRef.current !== null) window.clearTimeout(pushTimerRef.current);
         pushTimerRef.current = window.setTimeout(() => {
-          flushPushChanges();
+          pushTimerRef.current = null;
+          void pushHaneokaRunnerRef.current();
         }, 1200);
       }
     },
-    [server, token, flushPushChanges]
+    []
   );
 
   const handleFullGrowthMember = useCallback(
@@ -1400,7 +1867,10 @@ export default function App() {
         setBatchRunning(false);
         if (batchAbortRef.current === abortCtrl) batchAbortRef.current = null;
         if (!abortCtrl.signal.aborted) {
+          ghMutationSeqRef.current += 1;
           scheduleGhPush(600);
+        } else if (ghMutationSeqRef.current > ghPushedSeqRef.current) {
+          scheduleGhPush(1500);
         }
       }
     },
@@ -1485,23 +1955,23 @@ export default function App() {
           160
         );
 
-        setResults((prev) => {
-          const cur = prev[rid];
-          if (!cur) return prev;
+        const latestCur = resultsRef.current[rid];
+        if (latestCur) {
           const next = {
-            ...prev,
+            ...resultsRef.current,
             [rid]: {
-              ...cur,
+              ...latestCur,
               growthStatus: 'done' as const,
               growthStageText: undefined,
               growthAnalysis,
             },
           };
           resultsRef.current = next;
-          persistResults(server, next);
+          setResults(next);
+          persistResults(serverRef.current, next);
+          ghMutationSeqRef.current += 1;
           scheduleGhPush(1200);
-          return next;
-        });
+        }
       } catch (err) {
         console.warn('[runStage3ForRule] failed:', err);
         setResults((prev) =>
@@ -1529,14 +1999,16 @@ export default function App() {
   const handleSaveRuleSettings = (bandId: BandId, mission: MissionKey, nextCfg: RuleSettings, runNow: boolean) => {
     const rid = makeRuleId(bandId, mission);
     const now = Date.now();
-    const updatedMap = { ...ruleSettings, [rid]: nextCfg };
-    const updatedTimes = { ...ruleSettingsTimes, [rid]: now };
+    const targetServer = serverRef.current;
+    const updatedMap = { ...ruleSettingsRef.current, [rid]: nextCfg };
+    const updatedTimes = { ...ruleSettingsTimesRef.current, [rid]: now };
     ruleSettingsRef.current = updatedMap;
     ruleSettingsTimesRef.current = updatedTimes;
+    ghMutationSeqRef.current += 1;
     setRuleSettings(updatedMap);
     setRuleSettingsTimes(updatedTimes);
-    saveRuleSettings(server, updatedMap);
-    saveRuleSettingsTimes(server, updatedTimes);
+    saveRuleSettings(targetServer, updatedMap);
+    saveRuleSettingsTimes(targetServer, updatedTimes);
     setPendingReasons((prev) => ({ ...prev, [rid]: 'settings' }));
     setEditingRule(null);
     if (runNow) {
@@ -1548,9 +2020,10 @@ export default function App() {
 
   const handleCopySettingsToMission = (mission: MissionKey, sourceCfg: RuleSettings) => {
     const now = Date.now();
-    const updatedMap = { ...ruleSettings };
-    const updatedTimes = { ...ruleSettingsTimes };
-    const nextReasons = { ...pendingReasons };
+    const targetServer = serverRef.current;
+    const updatedMap = { ...ruleSettingsRef.current };
+    const updatedTimes = { ...ruleSettingsTimesRef.current };
+    const nextReasons: Partial<Record<RuleId, ChangeReason>> = {};
     for (const bid of BAND_IDS) {
       const rid = makeRuleId(bid, mission);
       const existing = updatedMap[rid];
@@ -1564,8 +2037,9 @@ export default function App() {
         battleCustomOpponentIds: existing.battleCustomOpponentIds,
         chartWeights: existing.chartWeights,
       };
-      if (catalog && box) {
-        const targetBox = merged.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
+      if (catalog && boxRef.current) {
+        const targetBox =
+          merged.scope === 'theoretical' ? buildTheoreticalBox(catalog, targetServer) : boxRef.current;
         const targetBandMembers = targetBox.members.filter(
           (m) => catalog.members[String(m.cardId)]?.bandId === bid
         );
@@ -1578,134 +2052,139 @@ export default function App() {
     }
     ruleSettingsRef.current = updatedMap;
     ruleSettingsTimesRef.current = updatedTimes;
+    ghMutationSeqRef.current += 1;
     setRuleSettings(updatedMap);
     setRuleSettingsTimes(updatedTimes);
-    saveRuleSettings(server, updatedMap);
-    saveRuleSettingsTimes(server, updatedTimes);
-    setPendingReasons(nextReasons);
+    saveRuleSettings(targetServer, updatedMap);
+    saveRuleSettingsTimes(targetServer, updatedTimes);
+    setPendingReasons((prev) => ({ ...prev, ...nextReasons }));
     scheduleGhPush(1500);
   };
 
   const handleAdoptParetoDeck = useCallback(
     (rid: RuleId, entry: SweepDeckEntry) => {
+      const cur = resultsRef.current[rid];
+      if (!cur) return;
       const now = Date.now();
-      setResults((prev) => {
-        const cur = prev[rid];
-        if (!cur) return prev;
-        const nextSelected =
-          entry.kind === 'base'
-            ? null
-            : buildDeckSelectionFromEntry(entry, {
-                resolution: {
-                  status: 'manual',
-                  note: `직접 채택 (${entry.label})`,
-                  resolvedAt: now,
-                },
-                selectedAt: now,
-              });
-        const nextDiff = cur.diff ? { ...cur.diff, acknowledged: true } : null;
-        const next = {
-          ...prev,
-          [rid]: {
-            ...cur,
-            selectedDeck: nextSelected,
-            selectedDeckUpdatedAt: now,
-            selectionResolution: null,
-            diff: nextDiff,
-          },
-        };
-        resultsRef.current = next;
-        persistResults(server, next);
-        scheduleGhPush(1500);
-        return next;
-      });
+      const targetServer = serverRef.current;
+      const nextSelected =
+        entry.kind === 'base'
+          ? null
+          : buildDeckSelectionFromEntry(entry, {
+              resolution: {
+                status: 'manual',
+                note: `직접 채택 (${entry.label})`,
+                resolvedAt: now,
+              },
+              selectedAt: now,
+            });
+      const nextDiff = cur.diff ? { ...cur.diff, acknowledged: true } : null;
+      const next = {
+        ...resultsRef.current,
+        [rid]: {
+          ...cur,
+          selectedDeck: nextSelected,
+          selectedDeckUpdatedAt: now,
+          selectionResolution: null,
+          diff: nextDiff,
+        },
+      };
+      resultsRef.current = next;
+      ghMutationSeqRef.current += 1;
+      setResults(next);
+      persistResults(targetServer, next);
+      scheduleGhPush(1500);
     },
-    [server, persistResults, scheduleGhPush]
+    [persistResults, scheduleGhPush]
   );
 
   const handleRevertToBase = useCallback(
     (rid: RuleId) => {
+      const cur = resultsRef.current[rid];
+      if (!cur) return;
       const now = Date.now();
-      setResults((prev) => {
-        const cur = prev[rid];
-        if (!cur) return prev;
-        const nextDiff = cur.diff ? { ...cur.diff, acknowledged: true } : null;
-        const next = {
-          ...prev,
-          [rid]: {
-            ...cur,
-            selectedDeck: null,
-            selectedDeckUpdatedAt: now,
-            selectionResolution: null,
-            diff: nextDiff,
-          },
-        };
-        resultsRef.current = next;
-        persistResults(server, next);
-        scheduleGhPush(1500);
-        return next;
-      });
-    },
-    [server, persistResults, scheduleGhPush]
-  );
-
-  const acknowledgeDiff = (rid: RuleId) => {
-    setResults((prev) => {
-      const cur = prev[rid];
-      if (!cur || (!cur.diff && !cur.selectionResolution?.needsReview)) return prev;
-      const nextSelRes = cur.selectionResolution
-        ? { ...cur.selectionResolution, needsReview: false }
-        : cur.selectionResolution;
-      const nextSel = cur.selectedDeck?.resolution
-        ? {
-            ...cur.selectedDeck,
-            resolution: { ...cur.selectedDeck.resolution, needsReview: false },
-          }
-        : cur.selectedDeck;
+      const targetServer = serverRef.current;
+      const nextDiff = cur.diff ? { ...cur.diff, acknowledged: true } : null;
       const next = {
-        ...prev,
+        ...resultsRef.current,
         [rid]: {
           ...cur,
-          diff: cur.diff ? { ...cur.diff, acknowledged: true } : cur.diff,
-          selectionResolution: nextSelRes,
-          selectedDeck: nextSel,
+          selectedDeck: null,
+          selectedDeckUpdatedAt: now,
+          selectionResolution: null,
+          diff: nextDiff,
         },
       };
       resultsRef.current = next;
-      persistResults(server, next);
+      ghMutationSeqRef.current += 1;
+      setResults(next);
+      persistResults(targetServer, next);
       scheduleGhPush(1500);
-      return next;
-    });
+    },
+    [persistResults, scheduleGhPush]
+  );
+
+  const acknowledgeDiff = (rid: RuleId) => {
+    const cur = resultsRef.current[rid];
+    if (!cur || (!cur.diff && !cur.selectionResolution?.needsReview)) return;
+    const targetServer = serverRef.current;
+    const nextSelRes = cur.selectionResolution
+      ? { ...cur.selectionResolution, needsReview: false }
+      : cur.selectionResolution;
+    const nextSel = cur.selectedDeck?.resolution
+      ? {
+          ...cur.selectedDeck,
+          resolution: { ...cur.selectedDeck.resolution, needsReview: false },
+        }
+      : cur.selectedDeck;
+    const next = {
+      ...resultsRef.current,
+      [rid]: {
+        ...cur,
+        diff: cur.diff ? { ...cur.diff, acknowledged: true } : cur.diff,
+        selectionResolution: nextSelRes,
+        selectedDeck: nextSel,
+      },
+    };
+    resultsRef.current = next;
+    ghMutationSeqRef.current += 1;
+    setResults(next);
+    persistResults(targetServer, next);
+    scheduleGhPush(1500);
   };
 
   const acknowledgeAllDiffs = () => {
-    setResults((prev) => {
-      const next = { ...prev };
-      for (const [k, v] of Object.entries(prev)) {
-        if (!v) continue;
-        const hasDiff = Boolean(v.diff && !v.diff.acknowledged);
-        const hasReview = Boolean(v.selectionResolution?.needsReview);
-        if (hasDiff || hasReview) {
-          next[k as RuleId] = {
-            ...v,
-            diff: v.diff ? { ...v.diff, acknowledged: true } : v.diff,
-            selectionResolution: v.selectionResolution
-              ? { ...v.selectionResolution, needsReview: false }
-              : v.selectionResolution,
-            selectedDeck: v.selectedDeck?.resolution
-              ? {
-                  ...v.selectedDeck,
-                  resolution: { ...v.selectedDeck.resolution, needsReview: false },
-                }
-              : v.selectedDeck,
-          };
-        }
+    const prev = resultsRef.current;
+    const targetServer = serverRef.current;
+    const next = { ...prev };
+    let changed = false;
+    for (const [k, v] of Object.entries(prev)) {
+      if (!v) continue;
+      const hasDiff = Boolean(v.diff && !v.diff.acknowledged);
+      const hasReview = Boolean(v.selectionResolution?.needsReview);
+      if (hasDiff || hasReview) {
+        changed = true;
+        next[k as RuleId] = {
+          ...v,
+          diff: v.diff ? { ...v.diff, acknowledged: true } : v.diff,
+          selectionResolution: v.selectionResolution
+            ? { ...v.selectionResolution, needsReview: false }
+            : v.selectionResolution,
+          selectedDeck: v.selectedDeck?.resolution
+            ? {
+                ...v.selectedDeck,
+                resolution: { ...v.selectedDeck.resolution, needsReview: false },
+              }
+            : v.selectedDeck,
+        };
       }
-      resultsRef.current = next;
-      persistResults(server, next);
-      scheduleGhPush(1500);
-      return next;
-    });
+    }
+    if (!changed) return;
+    resultsRef.current = next;
+    ghMutationSeqRef.current += 1;
+    setResults(next);
+    persistResults(targetServer, next);
+    scheduleGhPush(1500);
   };
 
   const all15RuleIds = useMemo(
@@ -2454,7 +2933,7 @@ export default function App() {
             syncBusy={syncBusy}
             pendingCount={pendingChanges.length}
             onPullNow={() => handlePullFromHaneoka(false)}
-            onPushNow={flushPushChanges}
+            onPushNow={() => flushPushChanges()}
             onApplyBoxEdits={handleApplyBoxEdits}
             ghConfig={ghConfig}
             onGhConfigChange={handleGhConfigChange}

@@ -565,24 +565,82 @@ export async function pullTeamData(
   };
 }
 
+/**
+ * Compacts queued Haneoka box changes while preserving latest chronological order
+ * and keeping ownership toggles (`own: false` / `own: true`) ordered safely relative to card field edits.
+ */
+export function compactBoxChanges(queue: BoxChangeEntry[]): BoxChangeEntry[] {
+  const ordered: BoxChangeEntry[] = [];
+  const findLastFalseOwnIdx = (ownKey: string): number => {
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      if (ordered[i].key === ownKey && ordered[i].value === false) return i;
+    }
+    return -1;
+  };
+
+  for (const entry of queue) {
+    const ownMatch = /^([ms]\.\d+)\.own$/.exec(entry.key);
+    if (ownMatch) {
+      const prefix = `${ownMatch[1]}.`;
+      if (entry.value === false) {
+        // Removing ownership supersedes all earlier changes for this card
+        for (let i = ordered.length - 1; i >= 0; i--) {
+          if (ordered[i].key.startsWith(prefix)) {
+            ordered.splice(i, 1);
+          }
+        }
+        ordered.push(entry);
+      } else {
+        const lastFalseIdx = findLastFalseOwnIdx(entry.key);
+        let alreadyOwned = false;
+        for (let i = ordered.length - 1; i > lastFalseIdx; i--) {
+          if (ordered[i].key === entry.key && ordered[i].value === true) {
+            alreadyOwned = true;
+            break;
+          }
+        }
+        if (!alreadyOwned) {
+          ordered.push(entry);
+        }
+      }
+      continue;
+    }
+
+    const cardMatch = /^([ms]\.\d+)\./.exec(entry.key);
+    const minIdx = cardMatch ? findLastFalseOwnIdx(`${cardMatch[1]}.own`) : -1;
+    for (let i = ordered.length - 1; i > minIdx; i--) {
+      if (ordered[i].key === entry.key) {
+        ordered.splice(i, 1);
+      }
+    }
+    ordered.push(entry);
+  }
+
+  return ordered;
+}
+
 export async function pushTeamChanges(
   server: ServerId,
   token: string,
   changes: BoxChangeEntry[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { keepalive?: boolean }
 ): Promise<{ revision: number; changed: number }> {
   const clean = token.trim();
   if (!clean) throw new Error('API 토큰이 없습니다.');
   if (!changes.length) return { revision: 0, changed: 0 };
+  const bodyStr = JSON.stringify({ changes });
+  const useKeepalive = Boolean(options?.keepalive && bodyStr.length < 60_000);
   const res = await fetch(`${HANEOKA_ORIGIN}/api/v1/team-data/${server}`, {
     method: 'POST',
     credentials: 'omit',
     cache: 'no-store',
+    keepalive: useKeepalive,
     headers: {
       Authorization: `Bearer ${clean}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ changes }),
+    body: bodyStr,
     signal,
   });
   if (!res.ok) {
