@@ -1,12 +1,25 @@
-import React, { useRef, useState } from 'react';
-import { Check, Crown, Info, Layers, Loader2, Pin, RotateCcw, Swords, X } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Check, Crown, Info, Layers, Loader2, Pin, RotateCcw, Swords, TrendingUp, X } from 'lucide-react';
 import { haneokaAssetUrl, pickLocalized } from '../haneoka/api';
 import { computeDeckDiff } from '../haneoka/defaults';
 import { formatSelectionIntent } from '../haneoka/gekisoSweep';
 import { getBaseJustMs } from '../haneoka/justSnaps';
-import type { ChangeReason, DeckSnapshot, HaneokaCatalog, MissionKey, RuleResult, RuleSettings, SweepDeckEntry } from '../types';
+import { buildProgressionLookup, getMemberGrowthStatus } from '../haneoka/progression';
+import type {
+  BandId,
+  ChangeReason,
+  DeckSnapshot,
+  HaneokaCatalog,
+  MissionKey,
+  RuleResult,
+  RuleSettings,
+  ServerId,
+  SweepDeckEntry,
+  TeamDataSnapshot,
+} from '../types';
 import { MISSION_ORDER } from '../types';
 import { DeckStrip, DISPLAY_SLOT_ORDER } from './DeckStrip';
+import { MemberGrowthPanel } from './MemberGrowthPanel';
 import { ParetoChart } from './ParetoChart';
 
 const SEAT_LABELS: Record<number, string> = {
@@ -19,12 +32,22 @@ const SEAT_LABELS: Record<number, string> = {
 
 interface RuleDetailModalProps {
   catalog: HaneokaCatalog;
+  server: ServerId;
+  box: TeamDataSnapshot;
+  hasUserBox: boolean;
+  regulationId: number | null;
   result: RuleResult;
   settings: RuleSettings;
   onClose: () => void;
   onAcknowledgeDiff: () => void;
   onAdoptDeck: (entry: SweepDeckEntry) => void;
   onRevertToBase: () => void;
+  onFullGrowthMember: (
+    cardId: number,
+    bandId: BandId,
+    vals: { awake: number; level: number; liveSkillLevel: number; gekisoSkillLevel: number }
+  ) => void;
+  onRunStage3: () => void;
   onOpenSettings: () => void;
   onRecalculate: () => void;
 }
@@ -61,12 +84,18 @@ function cardName(catalog: HaneokaCatalog, key: string | null): string {
 
 export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
   catalog,
+  server,
+  box,
+  hasUserBox,
+  regulationId,
   result,
   settings,
   onClose,
   onAcknowledgeDiff,
   onAdoptDeck,
   onRevertToBase,
+  onFullGrowthMember,
+  onRunStage3,
   onOpenSettings,
   onRecalculate,
 }) => {
@@ -121,8 +150,58 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
 
   const [hoveredSweepId, setHoveredSweepId] = useState<string | null>(null);
   const [selectedSweepId, setSelectedSweepId] = useState<string | null>(null);
+  const [paretoXMode, setParetoXMode] = useState<'loss' | 'score'>('loss');
+  const [showCeiling, setShowCeiling] = useState(false);
+  const [activeTab, setActiveTab] = useState<'pareto' | 'growth'>('pareto');
   const sweepRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const dominatedDetailsRef = useRef<HTMLDetailsElement | null>(null);
+
+  const progression = useMemo(() => buildProgressionLookup(catalog), [catalog]);
+  const ownedByKey = useMemo(
+    () => new Map(box.members.map((m) => [m.key, m])),
+    [box.members]
+  );
+
+  const mainUnmaxedCount = useMemo(() => {
+    if (!hasUserBox || settings.scope === 'theoretical') return 0;
+    return activeMembers.reduce((cnt, mk) => {
+      const owned = ownedByKey.get(mk);
+      const card = owned ? catalog.members[String(owned.cardId)] : undefined;
+      if (!owned || !card) return cnt;
+      return getMemberGrowthStatus(owned, progression.getMemberBounds(card)).isFullGrowth
+        ? cnt
+        : cnt + 1;
+    }, 0);
+  }, [hasUserBox, settings.scope, activeMembers, ownedByKey, catalog.members, progression]);
+
+  const externalPotentialCount = useMemo(() => {
+    if (!hasUserBox || settings.scope === 'theoretical' || !result.growthAnalysis) return 0;
+    const activeSet = new Set(activeMembers);
+    return result.growthAnalysis.potentialMembers.filter((p) => {
+      if (activeSet.has(p.memberKey)) return false;
+      const owned = ownedByKey.get(p.memberKey);
+      const card = owned ? catalog.members[String(owned.cardId)] : undefined;
+      if (!owned || !card) return false;
+      return !getMemberGrowthStatus(owned, progression.getMemberBounds(card)).isFullGrowth;
+    }).length;
+  }, [
+    hasUserBox,
+    settings.scope,
+    result.growthAnalysis,
+    activeMembers,
+    ownedByKey,
+    catalog.members,
+    progression,
+  ]);
+
+  const hasParetoTab = Boolean(
+    result.status === 'done' &&
+      (result.sweepStatus === 'running' ||
+        paretoEntries.length > 0 ||
+        (settings.mode === 'battle' && result.battleRows && result.battleRows.length > 0) ||
+        result.hits.length > 1)
+  );
+  const effectiveTab: 'pareto' | 'growth' = hasParetoTab ? activeTab : 'growth';
 
   const handleSelectSweepEntry = (id: string) => {
     const entry = sweepEntries.find((e) => e.id === id);
@@ -567,8 +646,55 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
             <div className="empty-rule-body">조건을 만족하는 편성이 없습니다.</div>
           )}
 
-          {/* Stage-2 Hybrid Pareto Tradeoff Staircase */}
-          {result.status === 'done' && (result.sweepStatus === 'running' || paretoEntries.length > 0) && (
+          {/* 2-Tab Navigation: Pareto Deck Comparison vs Growth & Pareto Improvement Comparison */}
+          {result.status === 'done' && activeMembers.length > 0 && hasParetoTab && (
+            <div className="modal-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === 'pareto'}
+                className={`modal-tab ${effectiveTab === 'pareto' ? 'modal-tab--active' : ''}`}
+                onClick={() => setActiveTab('pareto')}
+              >
+                <Layers size={14} />
+                <span>격주 파레토 덱 비교</span>
+                {result.sweepStatus === 'running' ? (
+                  <span className="badge badge--info">
+                    <Loader2 size={10} className="spin" /> 2단계
+                  </span>
+                ) : paretoEntries.length > 0 ? (
+                  <span className="badge badge--muted tabular">{paretoEntries.length}덱</span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={effectiveTab === 'growth'}
+                className={`modal-tab ${effectiveTab === 'growth' ? 'modal-tab--active' : ''}`}
+                onClick={() => setActiveTab('growth')}
+              >
+                <TrendingUp size={14} color={effectiveTab === 'growth' ? '#4ade80' : undefined} />
+                <span>육성 추천 & 파레토 비교</span>
+                {mainUnmaxedCount > 0 && (
+                  <span className="badge badge--growth tabular">메인 {mainUnmaxedCount}</span>
+                )}
+                {result.growthStatus === 'running' ? (
+                  <span className="badge badge--info">
+                    <Loader2 size={10} className="spin" /> 3단계
+                  </span>
+                ) : externalPotentialCount > 0 ? (
+                  <span className="badge badge--potential tabular">
+                    잠재력 +{externalPotentialCount}
+                  </span>
+                ) : null}
+              </button>
+            </div>
+          )}
+
+          {/* TAB 1: Stage-2 Hybrid Pareto Tradeoff Staircase (+ Battle / Top-K) */}
+          {effectiveTab === 'pareto' &&
+            result.status === 'done' &&
+            (result.sweepStatus === 'running' || paretoEntries.length > 0) && (
             <div className="settings-section" style={{ borderColor: 'rgba(56, 189, 248, 0.35)' }}>
               <div className="settings-section__title">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -607,6 +733,11 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                   adoptedId={adoptedId}
                   dominatorIds={dominatorIds}
                   previousDeckId={prevDeckStillOnPareto ? prevDeckId : null}
+                  xMode={paretoXMode}
+                  onXModeChange={setParetoXMode}
+                  showCeiling={showCeiling}
+                  onShowCeilingChange={setShowCeiling}
+                  ceilingPoints={result.growthAnalysis?.virtualCeiling}
                   onHover={setHoveredSweepId}
                   onSelect={handleSelectSweepEntry}
                   onAdopt={onAdoptDeck}
@@ -633,7 +764,10 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
           )}
 
           {/* Battle Simulation Matchup Table */}
-          {settings.mode === 'battle' && result.battleRows && result.battleRows.length > 0 && (
+          {effectiveTab === 'pareto' &&
+            settings.mode === 'battle' &&
+            result.battleRows &&
+            result.battleRows.length > 0 && (
             <div className="settings-section">
               <div className="settings-section__title">
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -684,7 +818,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
           )}
 
           {/* Top-K Alternative Hits (when k > 1) */}
-          {result.hits.length > 1 && (
+          {effectiveTab === 'pareto' && result.hits.length > 1 && (
             <div className="settings-section">
               <div className="settings-section__title">
                 <span>후보 순위 (Top {result.hits.length})</span>
@@ -717,6 +851,32 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                 ))}
               </div>
             </div>
+          )}
+          {/* TAB 2: Member Growth & Pareto Improvement Comparison */}
+          {effectiveTab === 'growth' && result.status === 'done' && activeMembers.length > 0 && (
+            <MemberGrowthPanel
+              catalog={catalog}
+              server={server}
+              box={box}
+              hasUserBox={hasUserBox}
+              regulationId={regulationId}
+              result={result}
+              settings={settings}
+              activeMembers={activeMembers}
+              activeSnaps={activeSnaps}
+              sweepEntries={sweepEntries}
+              adoptedId={adoptedId}
+              dominatorIds={dominatorIds}
+              previousDeckId={prevDeckStillOnPareto ? prevDeckId : null}
+              paretoXMode={paretoXMode}
+              onParetoXModeChange={setParetoXMode}
+              showCeiling={showCeiling}
+              onShowCeilingChange={setShowCeiling}
+              onAdoptDeck={onAdoptDeck}
+              onRunStage3={onRunStage3}
+              onFullGrowthMember={onFullGrowthMember}
+              onRecalculate={onRecalculate}
+            />
           )}
         </div>
 

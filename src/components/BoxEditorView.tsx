@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { haneokaAssetUrl, pickLocalized } from '../haneoka/api';
 import { getJustWindowSnapCandidates } from '../haneoka/justSnaps';
-import { buildProgressionLookup } from '../haneoka/progression';
+import { buildProgressionLookup, getMemberGrowthStatus } from '../haneoka/progression';
 import type { GitHubSyncConfig } from '../sync/githubSync';
 import type {
   BandId,
@@ -725,7 +725,7 @@ export const BoxEditorView: React.FC<BoxEditorViewProps> = ({
   const setMemberAllMax = (
     cardId: number,
     bandId: BandId,
-    vals: { awake: number; level: number; rank: number; liveSkillLevel: number; gekisoSkillLevel: number }
+    vals: { awake: number; level: number; liveSkillLevel: number; gekisoSkillLevel: number }
   ) => {
     onApplyBoxEdits(
       (prev) => ({
@@ -735,7 +735,6 @@ export const BoxEditorView: React.FC<BoxEditorViewProps> = ({
       [
         { key: `m.${cardId}.awk`, value: vals.awake },
         { key: `m.${cardId}.lvl`, value: vals.level },
-        { key: `m.${cardId}.rnk`, value: vals.rank },
         { key: `m.${cardId}.sk`, value: vals.liveSkillLevel },
         { key: `m.${cardId}.gsk`, value: vals.gekisoSkillLevel },
       ],
@@ -1233,13 +1232,7 @@ export const BoxEditorView: React.FC<BoxEditorViewProps> = ({
                 owned?.awake !== null && owned?.awake !== undefined
                   ? `특훈 ${owned.awake}`
                   : `특훈 미입력 (기본 ${bounds.minAwake})`;
-              const isAllMax =
-                Boolean(owned) &&
-                owned!.awake === bounds.maxAwake &&
-                owned!.level === bounds.maxLevelAtMaxAwake &&
-                owned!.rank === bounds.maxRank &&
-                owned!.liveSkillLevel === bounds.maxLiveSkill &&
-                owned!.gekisoSkillLevel === bounds.maxGekisoSkill;
+              const isAllMax = Boolean(owned && getMemberGrowthStatus(owned, bounds).isFullGrowth);
 
               return (
                 <div key={card.id} className={`box-card-item ${owned ? '' : 'box-card-item--unowned'}`}>
@@ -1370,12 +1363,11 @@ export const BoxEditorView: React.FC<BoxEditorViewProps> = ({
                           setMemberAllMax(card.id, card.bandId as BandId, {
                             awake: bounds.maxAwake,
                             level: bounds.maxLevelAtMaxAwake,
-                            rank: bounds.maxRank,
                             liveSkillLevel: bounds.maxLiveSkill,
                             gekisoSkillLevel: bounds.maxGekisoSkill,
                           })
                         }
-                        title={`특훈 ${bounds.maxAwake} · Lv.${bounds.maxLevelAtMaxAwake} · 각성 ${bounds.maxRank} · 스킬 MAX`}
+                        title={`각성 제외 풀육성: 특훈 ${bounds.maxAwake} · Lv.${bounds.maxLevelAtMaxAwake} · 라이브Sk ${bounds.maxLiveSkill} · 격주Sk ${bounds.maxGekisoSkill}`}
                       >
                         <span className="card-all-max-btn__title">
                           {isAllMax ? (
@@ -1384,12 +1376,12 @@ export const BoxEditorView: React.FC<BoxEditorViewProps> = ({
                             </>
                           ) : (
                             <>
-                              <Sparkles size={14} /> 전체 MAX
+                              <Sparkles size={14} /> 풀육성 MAX
                             </>
                           )}
                         </span>
                         <span className="card-all-max-btn__sub tabular">
-                          Lv.{bounds.maxLevelAtMaxAwake} · 특{bounds.maxAwake} · 각{bounds.maxRank}
+                          Lv.{bounds.maxLevelAtMaxAwake} · 특{bounds.maxAwake} · 스킬MAX (각성 제외)
                         </span>
                       </button>
                     </div>

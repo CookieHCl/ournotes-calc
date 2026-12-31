@@ -389,6 +389,76 @@ export interface DeckSelection {
   resolution?: DeckSelectionResolution;
 }
 
+export interface GrowthImpactMetrics {
+  baselineScore: number;
+  baselineSectionMetric: number;
+  upgradedScore: number;
+  upgradedSectionMetric: number;
+  scoreDelta: number;
+  scoreGainPercent: number;
+  sectionDelta: number;
+  sectionGainPercent: number;
+}
+
+export interface ParetoFrontierPoint {
+  score: number;
+  sectionMetric: number;
+  /** Score loss % relative to current rule's base #1 score (negative = exceeds current base!) */
+  scoreLossPercent: number;
+  label?: string;
+  originDeckId?: string;
+  originLabel?: string;
+  originScore?: number;
+  originSectionMetric?: number;
+  replacedKey?: string | null;
+  isNewOrImproved?: boolean;
+}
+
+export interface ParetoImprovementDetail {
+  kind: 'upgrade' | 'new-point';
+  targetDeckId?: string;
+  targetLabel?: string;
+  replacedKey?: string | null;
+  score: number;
+  sectionMetric: number;
+  scoreLossPercent: number;
+  scoreDelta: number;
+  scoreGainPercent: number;
+  sectionDelta: number;
+  sectionGainPercent: number;
+}
+
+export interface PotentialMemberAnalysis {
+  memberKey: string;
+  cardId: number;
+  inCurrentPareto: boolean;
+  inVirtualPareto: boolean;
+  improvedFrontier: ParetoFrontierPoint[];
+  improvements: ParetoImprovementDetail[];
+  improvedDeckCount: number;
+  newFrontierPointCount: number;
+  maxScoreDelta: number;
+  maxScoreGainPercent: number;
+  maxSectionDelta: number;
+  maxSectionGainPercent: number;
+  paretoGainScore: number;
+}
+
+export interface DeckPrecomputedGrowth {
+  baselineScore: number;
+  baselineSectionMetric: number;
+  byMember: Record<string, GrowthImpactMetrics>;
+  allMaxed: GrowthImpactMetrics | null;
+}
+
+export interface RuleGrowthAnalysis {
+  perParetoDeck: Record<string, DeckPrecomputedGrowth>;
+  virtualCeiling: ParetoFrontierPoint[];
+  potentialMembers: PotentialMemberAnalysis[];
+  scannedUnmaxedCount: number;
+  elapsedMs: number;
+}
+
 export interface RuleResult {
   ruleId: RuleId;
   bandId: BandId;
@@ -411,6 +481,10 @@ export interface RuleResult {
   sweepStageText?: string;
   sweepEntries?: SweepDeckEntry[];
   sweepElapsedMs?: number;
+  /** Stage-3 low-priority member growth & Pareto improvement potential analysis */
+  growthStatus?: 'idle' | 'running' | 'done' | 'error';
+  growthStageText?: string;
+  growthAnalysis?: RuleGrowthAnalysis;
   /** Optional non-base Pareto deck adopted as the active main deck (null/undefined = base #1) */
   selectedDeck?: DeckSelection | null;
   /** Timestamp of latest manual adoption / revert (used for cloud sync merge) */

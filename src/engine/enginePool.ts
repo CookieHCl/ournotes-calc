@@ -19,6 +19,7 @@ import {
   type SweepBranchSpec,
 } from '../haneoka/gekisoSweep';
 import { resolveJustWindow } from '../haneoka/justSnaps';
+import { applyMemberFullGrowth, buildProgressionLookup, getMemberGrowthStatus } from '../haneoka/progression';
 import {
   BATTLE_TIER_LABELS,
   BATTLE_TIERS,
@@ -29,10 +30,16 @@ import {
 import type {
   BandId,
   BattleRow,
+  DeckPrecomputedGrowth,
   EngineHit,
+  GrowthImpactMetrics,
   HaneokaCatalog,
   MissionCode,
   MissionKey,
+  ParetoFrontierPoint,
+  ParetoImprovementDetail,
+  PotentialMemberAnalysis,
+  RuleGrowthAnalysis,
   RuleId,
   RuleSettings,
   ServerId,
@@ -1046,7 +1053,8 @@ export class ArenaEnginePool {
     members: string[],
     snaps: (string | null)[],
     knownAllSongsScore: number | undefined,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    priority = 5
   ): Promise<{
     score: number;
     power: number;
@@ -1106,7 +1114,7 @@ export class ArenaEnginePool {
           arena: arenaBase,
         },
       };
-      const slot = await this.acquireSlot(bandId, signal, 5);
+      const slot = await this.acquireSlot(bandId, signal, priority);
       try {
         const out = await this.callSlot(
           slot,
@@ -1920,6 +1928,1308 @@ export class ArenaEnginePool {
       sweepEntries: finalSnap?.sweepEntries ?? [],
       sweepElapsedMs: Math.round(performance.now() - t0),
       previousDeckEval,
+    };
+  }
+
+  private buildImpactMetrics(
+    baseline: { score: number; sectionMetric: number },
+    upgraded: { score: number; sectionMetric: number }
+  ): GrowthImpactMetrics {
+    const scoreDelta = upgraded.score - baseline.score;
+    const sectionDelta = upgraded.sectionMetric - baseline.sectionMetric;
+    const scoreGainPercent =
+      baseline.score > 0 ? Math.round((scoreDelta / baseline.score) * 10000) / 100 : 0;
+    const sectionGainPercent =
+      baseline.sectionMetric > 0
+        ? Math.round((sectionDelta / baseline.sectionMetric) * 1000) / 10
+        : 0;
+    return {
+      baselineScore: baseline.score,
+      baselineSectionMetric: baseline.sectionMetric,
+      upgradedScore: upgraded.score,
+      upgradedSectionMetric: upgraded.sectionMetric,
+      scoreDelta,
+      scoreGainPercent,
+      sectionDelta,
+      sectionGainPercent,
+    };
+  }
+
+  /**
+   * Measures exact Total Score + GEKISO Section Metric gains when individually (and optionally jointly)
+   * full-growing (특훈·레벨·라이브Sk·격주Sk MAX, keeping 각성 rank unchanged) target members in a concrete deck.
+   * Used as a fast fallback when Stage-3 cache is unavailable or box was just edited inside the modal.
+   */
+  async evaluateDeckUpgradeImpact(
+    catalog: HaneokaCatalog,
+    input: SolveRuleInput,
+    deck: { members: string[]; snaps: (string | null)[] },
+    targetMemberKeys: string[],
+    includeAllMaxed = true,
+    signal?: AbortSignal,
+    priority = 150
+  ): Promise<DeckPrecomputedGrowth> {
+    await this.ensureReady(catalog);
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+    const songs = getBandExpertSongs(catalog, input.bandId);
+    const loadedCharts = await this.loadBandCharts(catalog, songs, signal);
+    const allWeights = getChartWeightsArray(songs, input.settings.chartWeights);
+    const noteCountMap = new Map(loadedCharts.map((c) => [songKey(c.song), c.noteCount]));
+    const chartMap = new Map(loadedCharts.map((c) => [songKey(c.song), c]));
+    const rep = pickRepresentativeCharts(songs, noteCountMap, allWeights);
+    const repCharts = rep.songs.map((sg) => chartMap.get(songKey(sg))!);
+
+    const progression = buildProgressionLookup(catalog);
+    const buildUpgradedBox = (keysToMax: Set<string>): TeamDataSnapshot => ({
+      ...input.box,
+      members: input.box.members.map((m) => {
+        if (!keysToMax.has(m.key)) return m;
+        const card = catalog.members[String(m.cardId)];
+        if (!card) return m;
+        return applyMemberFullGrowth(m, progression.getMemberBounds(card));
+      }),
+    });
+
+    const uniqueTargets = [...new Set(targetMemberKeys)].filter((mk) => deck.members.includes(mk));
+    const evalInput: SolveRuleInput = {
+      ...input,
+      settings: { ...input.settings, scope: 'box' },
+    };
+
+    const [baseline, perMemberEvals, allMaxedEval] = await Promise.all([
+      this.evaluateTeamBreakdown(
+        catalog,
+        evalInput,
+        loadedCharts,
+        repCharts,
+        rep.weights,
+        deck.members,
+        deck.snaps,
+        undefined,
+        signal,
+        priority
+      ),
+      Promise.all(
+        uniqueTargets.map(async (mk) => {
+          const ev = await this.evaluateTeamBreakdown(
+            catalog,
+            { ...evalInput, box: buildUpgradedBox(new Set([mk])) },
+            loadedCharts,
+            repCharts,
+            rep.weights,
+            deck.members,
+            deck.snaps,
+            undefined,
+            signal,
+            priority
+          );
+          return [mk, ev] as const;
+        })
+      ),
+      includeAllMaxed && uniqueTargets.length >= 2
+        ? this.evaluateTeamBreakdown(
+            catalog,
+            { ...evalInput, box: buildUpgradedBox(new Set(uniqueTargets)) },
+            loadedCharts,
+            repCharts,
+            rep.weights,
+            deck.members,
+            deck.snaps,
+            undefined,
+            signal,
+            priority
+          )
+        : Promise.resolve(null),
+    ]);
+
+    const byMember: Record<string, GrowthImpactMetrics> = {};
+    for (const [mk, ev] of perMemberEvals) {
+      byMember[mk] = this.buildImpactMetrics(baseline, ev);
+    }
+
+    const allMaxed =
+      allMaxedEval !== null
+        ? this.buildImpactMetrics(baseline, allMaxedEval)
+        : uniqueTargets.length === 1
+        ? byMember[uniqueTargets[0]] ?? null
+        : null;
+
+    return {
+      baselineScore: baseline.score,
+      baselineSectionMetric: baseline.sectionMetric,
+      byMember,
+      allMaxed,
+    };
+  }
+
+  /**
+   * Stage-3 Low-Priority Member Growth & Pareto Improvement Pipeline (Method B Hybrid):
+   * - Runs strictly below Stage 1 (0) and Stage 2 (5..100) using priorityBase=200+.
+   * - Pass 1: Virtual Full-Growth Pareto Ceiling (`F_virtual`, 각성 rank preserved!)
+   *   filters out dead-end / inferior R & SR cards and yields optimal snap/leader layouts `V_j`.
+   * - Pass 2: Precomputes `perParetoDeck` (0ms main-deck switching cache!) AND evaluates each
+   *   surviving candidate's exact 1-card Pareto frontier improvement (`F_C` vs `F_0`), ranked by
+   *   exact 2D Pareto Hypervolume gain!
+   */
+  async solveRuleGrowth(
+    catalog: HaneokaCatalog,
+    input: SolveRuleInput,
+    currentParetoEntries: SweepDeckEntry[],
+    callbacks: { onStage?: (text: string) => void } = {},
+    signal?: AbortSignal,
+    priorityBase = 200
+  ): Promise<RuleGrowthAnalysis> {
+    const t0 = performance.now();
+    await this.ensureReady(catalog);
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+    const { bandId, mission, musicType, regulationId, server, settings } = input;
+    if (settings.scope === 'theoretical' || currentParetoEntries.length === 0) {
+      return {
+        perParetoDeck: {},
+        virtualCeiling: [],
+        potentialMembers: [],
+        scannedUnmaxedCount: 0,
+        elapsedMs: 0,
+      };
+    }
+
+    const progression = buildProgressionLookup(catalog);
+    const excludedSet = new Set(settings.excludedMembers);
+    const allBandUnmaxedSet = new Set<string>();
+    for (const m of input.box.members) {
+      const card = catalog.members[String(m.cardId)];
+      if (!card || card.bandId !== bandId) continue;
+      if (excludedSet.has(m.key)) continue;
+      const gs = getMemberGrowthStatus(m, progression.getMemberBounds(card));
+      if (!gs.isFullGrowth) allBandUnmaxedSet.add(m.key);
+    }
+
+    if (allBandUnmaxedSet.size === 0) {
+      return {
+        perParetoDeck: {},
+        virtualCeiling: [],
+        potentialMembers: [],
+        scannedUnmaxedCount: 0,
+        elapsedMs: Math.round(performance.now() - t0),
+      };
+    }
+
+    const songs = getBandExpertSongs(catalog, bandId);
+    const loadedCharts = await this.loadBandCharts(catalog, songs, signal);
+    const allWeights = getChartWeightsArray(songs, settings.chartWeights);
+    const noteCountMap = new Map(loadedCharts.map((c) => [songKey(c.song), c.noteCount]));
+    const chartMap = new Map(loadedCharts.map((c) => [songKey(c.song), c]));
+    const rep = pickRepresentativeCharts(songs, noteCountMap, allWeights);
+    const repCharts = rep.songs.map((sg) => chartMap.get(songKey(sg))!);
+    const repSongs = repCharts.map((c) => c.song);
+    const secCharts =
+      repCharts.length <= 2
+        ? repCharts
+        : [
+            repCharts[Math.floor((repCharts.length - 1) * 0.25)],
+            repCharts[Math.ceil((repCharts.length - 1) * 0.75)],
+          ];
+    const secSongs = secCharts.map((c) => c.song);
+
+    const evalInput: SolveRuleInput = {
+      ...input,
+      settings: { ...settings, scope: 'box' },
+    };
+    const missionCode = missionKeyToCode(mission);
+    const missions: [MissionCode, MissionCode, MissionCode] = [
+      missionCode,
+      missionCode,
+      missionCode,
+    ];
+
+    // Ensure every current Pareto deck has a valid baseline (score, sectionMetric)
+    const paretoDecks = await Promise.all(
+      currentParetoEntries.map(async (e) => {
+        if (e.sectionMetric > 0 && e.score > 0) {
+          return {
+            id: e.id,
+            label: e.label,
+            kind: e.kind,
+            members: e.members,
+            snaps: e.snaps,
+            score: e.score,
+            sectionMetric: e.sectionMetric,
+          };
+        }
+        const ev = await this.evaluateTeamBreakdown(
+          catalog,
+          evalInput,
+          loadedCharts,
+          repCharts,
+          rep.weights,
+          e.members,
+          e.snaps,
+          e.score > 0 ? e.score : undefined,
+          signal,
+          priorityBase + 45
+        );
+        return {
+          id: e.id,
+          label: e.label,
+          kind: e.kind,
+          members: e.members,
+          snaps: e.snaps,
+          score: ev.score,
+          sectionMetric: ev.sectionMetric,
+        };
+      })
+    );
+
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+    const baseDeck = paretoDecks.find((d) => d.kind === 'base') ?? paretoDecks[0];
+    const currentBaseScore = baseDeck.score;
+    const calcLossPct = (sc: number) =>
+      currentBaseScore > 0
+        ? Math.round(((currentBaseScore - sc) / currentBaseScore) * 10000) / 100
+        : 0;
+
+    // ===== PASS 1: Virtual Full-Growth Pareto Ceiling (각성 rank preserved!) =====
+    callbacks.onStage?.('3단계: 전원 풀육성(각성 유지) 파레토 탐색 중…');
+
+    const virtualBox: TeamDataSnapshot = {
+      ...input.box,
+      members: input.box.members.map((m) => {
+        const card = catalog.members[String(m.cardId)];
+        if (!card || card.bandId !== bandId) return m;
+        return applyMemberFullGrowth(m, progression.getMemberBounds(card));
+      }),
+    };
+    const virtualBandMembers = virtualBox.members.filter(
+      (m) => catalog.members[String(m.cardId)]?.bandId === bandId
+    );
+    const virtualBandMap = new Map(virtualBandMembers.map((m) => [m.key, m]));
+    const unknownPolicy = settings.unknownPolicy;
+    const luckBranches =
+      mission === 'luck'
+        ? buildStage1LuckBranches(catalog, virtualBandMembers, { ...settings, scope: 'box' })
+        : null;
+
+    const runOneVirtualReq = async (
+      req: Record<string, unknown>,
+      chartsToUse: { song: SongRef; bytes: Uint8Array }[],
+      priority: number
+    ): Promise<{ hit: EngineHit | null; proven: boolean }> => {
+      const slot = await this.acquireSlot(bandId, signal, priority);
+      try {
+        const out = await this.callSlot(
+          slot,
+          { op: 'run', request: req, charts: chartsToUse },
+          undefined,
+          signal
+        );
+        const res = out.res as {
+          overall?: EngineHit[];
+          results?: { proven?: boolean }[];
+        };
+        return {
+          hit: res.overall?.[0] ?? null,
+          proven: Boolean(res.results?.length && res.results.every((r) => r.proven)),
+        };
+      } finally {
+        this.releaseSlot(slot, bandId);
+      }
+    };
+
+    const virtualScoreSettings: RuleSettings = {
+      ...settings,
+      scope: 'box',
+      mode: 'score',
+      k: 1,
+      timeLimitMs: null,
+    };
+    const virtualInput: SolveRuleInput = {
+      ...input,
+      box: virtualBox,
+      settings: virtualScoreSettings,
+    };
+
+    // Pass 1.1: Virtual #1 Score
+    let vBaseHit: EngineHit | null = null;
+    if (luckBranches === null) {
+      const { request } = this.buildEngineRequest(catalog, virtualInput, songs, false);
+      vBaseHit = (await runOneVirtualReq(request, loadedCharts, priorityBase)).hit;
+    } else if (luckBranches.length > 0) {
+      const outs = await Promise.all(
+        luckBranches.map((br) => {
+          const brSettings: RuleSettings = {
+            ...virtualScoreSettings,
+            requiredMembers: br.requiredMembers,
+            excludedMembers: br.excludedMembers,
+            minMissionMembers: br.minMissionMembers,
+          };
+          const { request } = this.buildEngineRequest(
+            catalog,
+            { ...virtualInput, settings: brSettings },
+            songs,
+            false
+          );
+          return runOneVirtualReq(request, loadedCharts, priorityBase);
+        })
+      );
+      for (const o of outs) {
+        if (!o.hit?.members?.length) continue;
+        if (!vBaseHit || (o.hit.score?.mean ?? o.hit.key) > (vBaseHit.score?.mean ?? vBaseHit.key)) {
+          vBaseHit = o.hit;
+        }
+      }
+    }
+
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+    let virtualParetoEntries: SweepDeckEntry[] = [];
+    if (vBaseHit?.members?.length === 5) {
+      interface VirtualRawDeck {
+        label: string;
+        kind: SweepDeckEntry['kind'];
+        members: string[];
+        snaps: (string | null)[];
+        power: number;
+        knownScore?: number;
+        proven: boolean;
+      }
+
+      const vCollected: VirtualRawDeck[] = [
+        {
+          label: '기준 1위',
+          kind: 'base',
+          members: [...vBaseHit.members],
+          snaps: [...vBaseHit.snaps],
+          power: vBaseHit.power,
+          knownScore: vBaseHit.score?.mean ?? vBaseHit.key,
+          proven: true,
+        },
+      ];
+      const vBaseId = deckCanonicalId(vBaseHit.members, vBaseHit.snaps);
+
+      // Pass 1.2: Lightweight virtual sweep (count/LUCK-GP + arenaCandidates + up to 5 adaptive sections)
+      const vCountTasks = buildHybridSweepTasks({
+        catalog,
+        bandId,
+        mission,
+        baseMembers: vBaseHit.members,
+        bandBoxMembers: virtualBandMembers,
+        settings: virtualScoreSettings,
+      });
+
+      const vCountTrack = Promise.all(
+        vCountTasks.map(async (task) => {
+          if (signal?.aborted) return;
+          const brOuts = await Promise.all(
+            task.branches.map((br) => {
+              const brSettings: RuleSettings = {
+                ...virtualScoreSettings,
+                requiredMembers: br.requiredMembers,
+                excludedMembers: br.excludedMembers,
+                minMissionMembers: br.minMissionMembers,
+              };
+              const { request } = this.buildEngineRequest(
+                catalog,
+                { ...virtualInput, settings: brSettings },
+                songs,
+                false
+              );
+              return runOneVirtualReq(request, loadedCharts, priorityBase + 10);
+            })
+          );
+          let bestHit: EngineHit | null = null;
+          let bestScore = -Infinity;
+          let allProven = true;
+          for (const o of brOuts) {
+            if (!o.proven) allProven = false;
+            if (o.hit?.members?.length === 5) {
+              const sc = o.hit.score?.mean ?? o.hit.key;
+              if (sc > bestScore) {
+                bestScore = sc;
+                bestHit = o.hit;
+              }
+            }
+          }
+          if (bestHit) {
+            vCollected.push({
+              label: task.label,
+              kind: task.kind,
+              members: [...bestHit.members],
+              snaps: [...bestHit.snaps],
+              power: bestHit.power,
+              knownScore: bestScore,
+              proven: allProven,
+            });
+          }
+        })
+      );
+
+      const vCandTrack = (async () => {
+        if (signal?.aborted) return;
+        try {
+          const refObj = {
+            members: vBaseHit!.members,
+            snaps: vBaseHit!.snaps,
+            leader: vBaseHit!.members[0],
+          };
+          const candReqs: Record<string, unknown>[] = [];
+          if (luckBranches === null) {
+            const { request } = this.buildEngineRequest(catalog, virtualInput, repSongs, false);
+            candReqs.push(request);
+          } else {
+            const compat = luckBranches
+              .filter(
+                (br) =>
+                  br.requiredMembers.every((k) => vBaseHit!.members.includes(k)) &&
+                  br.excludedMembers.every((k) => !vBaseHit!.members.includes(k))
+              )
+              .slice(0, 2);
+            for (const br of compat) {
+              const brSettings: RuleSettings = {
+                ...virtualScoreSettings,
+                requiredMembers: br.requiredMembers,
+                excludedMembers: br.excludedMembers,
+                minMissionMembers: br.minMissionMembers,
+              };
+              const { request } = this.buildEngineRequest(
+                catalog,
+                { ...virtualInput, settings: brSettings },
+                repSongs,
+                false
+              );
+              candReqs.push(request);
+            }
+          }
+
+          const rawLists = await Promise.all(
+            candReqs.map(async (req) => {
+              if (signal?.aborted) return [];
+              const slot = await this.acquireSlot(bandId, signal, priorityBase + 5);
+              try {
+                const out = await this.callSlot(
+                  slot,
+                  { op: 'arenaCandidates', request: req, references: [refObj], charts: repCharts },
+                  undefined,
+                  signal
+                );
+                return (out.res as BattleCandidateTeam[]) || [];
+              } finally {
+                this.releaseSlot(slot, bandId);
+              }
+            })
+          );
+
+          const uniq = new Map<string, BattleCandidateTeam>();
+          for (const list of rawLists) {
+            for (const c of list) {
+              if (!c.members || c.members.length !== 5) continue;
+              const id = deckCanonicalId(c.members, c.snaps);
+              if (id === vBaseId || uniq.has(id)) continue;
+              uniq.set(id, c);
+            }
+          }
+          if (uniq.size === 0 || signal?.aborted) return;
+
+          const screenChart = repCharts[Math.floor(repCharts.length / 2)] ?? repCharts[0];
+          const screened = await Promise.all(
+            [...uniq.values()].map(async (cand) => {
+              if (signal?.aborted) return null;
+              const usedM = new Set(cand.members);
+              const usedS = new Set(cand.snaps.filter((s): s is string => s !== null));
+              const reqPayload = {
+                members: virtualBox.members.filter((m) => usedM.has(m.key)),
+                snaps: virtualBox.snaps.filter((s) => usedS.has(s.key)),
+                player: virtualBox.player,
+                unknownPolicy,
+                songs: [screenChart.song],
+                team: { leader: cand.members[0], members: cand.members, snaps: cand.snaps },
+                play: { great: 0, good: 0, bad: 0, miss: 0 },
+                event: null,
+                challengeEventId: null,
+                sectionBreakdown: true,
+                gekiso: {
+                  accuracy: { great: 0, just: 1 },
+                  rank: settings.ranks[0],
+                  ranks: settings.ranks,
+                  seeds: mission === 'luck' ? 8 : 0,
+                  arena: { bandId, mode: 'shared', server, regulationId, musicType, missions },
+                },
+              };
+              const slot = await this.acquireSlot(bandId, signal, priorityBase + 8);
+              try {
+                const out = await this.callSlot(
+                  slot,
+                  { op: 'evaluate', request: reqPayload, charts: [screenChart] },
+                  undefined,
+                  signal
+                );
+                const ev = (
+                  out.res as { score?: { mean?: number }; sectionSummary?: { metrics?: number[] } }[]
+                )?.[0];
+                const m = ev?.sectionSummary?.metrics ?? [0, 0, 0];
+                return {
+                  cand,
+                  sc: ev?.score?.mean ?? 0,
+                  sec: (m[0] + m[1] + m[2]) / 3,
+                };
+              } catch (err) {
+                if ((err as Error)?.name === 'AbortError') throw err;
+                return null;
+              } finally {
+                this.releaseSlot(slot, bandId);
+              }
+            })
+          );
+
+          const valid = screened
+            .filter((x): x is { cand: BattleCandidateTeam; sc: number; sec: number } => x !== null)
+            .sort((a, b) => b.sc - a.sc || b.sec - a.sec);
+          const secTol = mission === 'luck' ? 0.985 : 1;
+          let bestSec = -Infinity;
+          let added = 0;
+          for (const item of valid) {
+            if (item.sec > bestSec * secTol + 0.05) {
+              if (item.sec > bestSec) bestSec = item.sec;
+              vCollected.push({
+                label: '다목적 후보',
+                kind: 'candidates',
+                members: [...item.cand.members],
+                snaps: [...item.cand.snaps],
+                power: item.cand.power ?? 0,
+                proven: true,
+              });
+              added++;
+              if (added >= 6) break;
+            }
+          }
+        } catch (err) {
+          if ((err as Error)?.name === 'AbortError') throw err;
+        }
+      })();
+
+      const vSecTrack = (async () => {
+        const maxLossPct =
+          settings.sweepSectionMaxLossPercent > 0
+            ? Math.min(35, settings.sweepSectionMaxLossPercent)
+            : 20;
+        if (maxLossPct <= 0 || signal?.aborted) return;
+        if (luckBranches !== null && luckBranches.length === 0) return;
+
+        let curMaxLoss = maxLossPct / 100;
+        const MAX_STEPS = 5;
+        const MIN_STOP = 0.008;
+        const STEP_EPS = 0.003;
+
+        for (let step = 0; step < MAX_STEPS; step++) {
+          if (signal?.aborted || curMaxLoss < MIN_STOP) break;
+          const capDisplay = Math.round(curMaxLoss * 1000) / 10;
+          const secPrio = priorityBase + 20 + step * 3;
+          let winnerHit: EngineHit | null = null;
+          let winnerProven = true;
+
+          try {
+            if (luckBranches === null) {
+              const secSettings: RuleSettings = {
+                ...virtualScoreSettings,
+                mode: 'sections',
+                prioritySection: 0,
+                maxBaseLossPercent: curMaxLoss * 100,
+              };
+              const { request } = this.buildEngineRequest(
+                catalog,
+                { ...virtualInput, settings: secSettings },
+                secSongs,
+                false
+              );
+              if (mission === 'luck') (request.goal as Record<string, unknown>).seeds = 8;
+              const { hit, proven } = await runOneVirtualReq(request, secCharts, secPrio);
+              if (hit?.members?.length === 5) {
+                winnerHit = hit;
+                winnerProven = proven;
+                vCollected.push({
+                  label: `구간최적 (≤${capDisplay}%)`,
+                  kind: 'sections',
+                  members: [...hit.members],
+                  snaps: [...hit.snaps],
+                  power: hit.power,
+                  proven,
+                });
+              }
+            } else {
+              const brOuts = await Promise.all(
+                luckBranches.map((br) => {
+                  const brSecSettings: RuleSettings = {
+                    ...virtualScoreSettings,
+                    mode: 'sections',
+                    prioritySection: 0,
+                    maxBaseLossPercent: curMaxLoss * 100,
+                    requiredMembers: br.requiredMembers,
+                    excludedMembers: br.excludedMembers,
+                    minMissionMembers: br.minMissionMembers,
+                  };
+                  const { request } = this.buildEngineRequest(
+                    catalog,
+                    { ...virtualInput, settings: brSecSettings },
+                    secSongs,
+                    false
+                  );
+                  (request.goal as Record<string, unknown>).seeds = 8;
+                  return runOneVirtualReq(request, secCharts, secPrio);
+                })
+              );
+              let bestO: { hit: EngineHit; proven: boolean } | null = null;
+              for (const o of brOuts) {
+                if (!o.hit?.members?.length) continue;
+                if (!bestO || (o.hit.key ?? 0) > (bestO.hit.key ?? 0)) {
+                  bestO = { hit: o.hit, proven: o.proven };
+                }
+              }
+              if (bestO) {
+                winnerHit = bestO.hit;
+                winnerProven = bestO.proven;
+                vCollected.push({
+                  label: `구간최적 (≤${capDisplay}%)`,
+                  kind: 'sections',
+                  members: [...bestO.hit.members],
+                  snaps: [...bestO.hit.snaps],
+                  power: bestO.hit.power,
+                  proven: bestO.proven,
+                });
+              }
+            }
+          } catch (err) {
+            if ((err as Error)?.name === 'AbortError') throw err;
+            break;
+          }
+
+          if (!winnerHit) break;
+          if (deckCanonicalId(winnerHit.members, winnerHit.snaps) === vBaseId) break;
+
+          const sp = winnerHit.sectionPerformance as
+            | { baseMean?: number; referenceBaseMean?: number }
+            | undefined;
+          let actualLoss: number;
+          if (
+            winnerProven &&
+            sp &&
+            typeof sp.referenceBaseMean === 'number' &&
+            sp.referenceBaseMean > 0 &&
+            typeof sp.baseMean === 'number' &&
+            Number.isFinite(sp.baseMean)
+          ) {
+            actualLoss = Math.max(0, 1 - sp.baseMean / sp.referenceBaseMean);
+          } else {
+            actualLoss = Math.max(0, curMaxLoss - 0.06);
+          }
+          curMaxLoss = Math.min(curMaxLoss, actualLoss) - STEP_EPS;
+        }
+      })();
+
+      await Promise.all([vCountTrack, vCandTrack, vSecTrack]);
+      if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+      // Evaluate unique virtual decks under virtualBox
+      const uniqueVirtual = new Map<string, VirtualRawDeck>();
+      for (const d of vCollected) {
+        const id = deckCanonicalId(d.members, d.snaps);
+        if (!uniqueVirtual.has(id) || d.kind === 'base') uniqueVirtual.set(id, d);
+      }
+
+      const vEvalList = await Promise.all(
+        [...uniqueVirtual.entries()].map(async ([id, d]) => {
+          const ev = await this.evaluateTeamBreakdown(
+            catalog,
+            virtualInput,
+            loadedCharts,
+            repCharts,
+            rep.weights,
+            d.members,
+            d.snaps,
+            d.knownScore,
+            signal,
+            priorityBase + 45
+          );
+          const gSum = analyzeDeckGekiso(catalog, d.members, virtualBandMap, mission, unknownPolicy);
+          return {
+            id,
+            raw: {
+              label: d.label,
+              kind: d.kind,
+              members: d.members,
+              snaps: d.snaps,
+              power: ev.power || d.power,
+              score: ev.score,
+              sectionMetric: ev.sectionMetric,
+              sectionMetrics: ev.sectionMetrics,
+              missionCount: gSum.missionCount,
+              luckDetail: gSum.luckDetail,
+              proven: d.proven,
+            } satisfies RawSweepCandidate,
+          };
+        })
+      );
+
+      virtualParetoEntries = finalizeParetoSweepEntries(
+        vBaseId,
+        vEvalList.map((x) => x.raw)
+      ).filter((e) => e.pareto);
+    }
+
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+    const virtualCeiling: ParetoFrontierPoint[] = virtualParetoEntries
+      .map((e) => ({
+        score: e.score,
+        sectionMetric: e.sectionMetric,
+        scoreLossPercent: calcLossPct(e.score),
+        label: e.label,
+      }))
+      .sort((a, b) => b.score - a.score || a.sectionMetric - b.sectionMetric);
+
+    // Candidate set (Method B compression):
+    // Union of unmaxed cards in current Pareto decks AND unmaxed cards in virtual Pareto ceiling.
+    const currentParetoMemberSet = new Set<string>();
+    for (const d of paretoDecks) {
+      for (const mk of d.members) {
+        if (allBandUnmaxedSet.has(mk)) currentParetoMemberSet.add(mk);
+      }
+    }
+    const virtualParetoMemberSet = new Set<string>();
+    const virtualLeaderSet = new Set<string>();
+    for (const v of virtualParetoEntries) {
+      if (v.members[0]) virtualLeaderSet.add(v.members[0]);
+      for (const mk of v.members) {
+        if (allBandUnmaxedSet.has(mk)) virtualParetoMemberSet.add(mk);
+      }
+    }
+    const candidateKeys = [
+      ...new Set([...currentParetoMemberSet, ...virtualParetoMemberSet]),
+    ];
+
+    if (candidateKeys.length === 0) {
+      return {
+        perParetoDeck: {},
+        virtualCeiling,
+        potentialMembers: [],
+        scannedUnmaxedCount: allBandUnmaxedSet.size,
+        elapsedMs: Math.round(performance.now() - t0),
+      };
+    }
+
+    // ===== PASS 2: Precompute perParetoDeck + 1-Card Pareto Frontier Improvement =====
+    callbacks.onStage?.(`3단계: 잠재력 후보 ${candidateKeys.length}명 파레토 개선도 실측 중…`);
+
+    const buildUpgradedBox = (keysToMax: Set<string>): TeamDataSnapshot => ({
+      ...input.box,
+      members: input.box.members.map((m) => {
+        if (!keysToMax.has(m.key)) return m;
+        const card = catalog.members[String(m.cardId)];
+        return card ? applyMemberFullGrowth(m, progression.getMemberBounds(card)) : m;
+      }),
+    });
+
+    // Shared evaluation cache: `${upgradedMemberKey}:${deckCanonicalId}` -> eval result
+    const singleEvalCache = new Map<
+      string,
+      Promise<{ score: number; sectionMetric: number }>
+    >();
+    const evalDeckWithSingleMax = (
+      mk: string,
+      members: string[],
+      snaps: (string | null)[]
+    ): Promise<{ score: number; sectionMetric: number }> => {
+      const cacheKey = `${mk}:${deckCanonicalId(members, snaps)}`;
+      const hit = singleEvalCache.get(cacheKey);
+      if (hit) return hit;
+      const p = this.evaluateTeamBreakdown(
+        catalog,
+        { ...evalInput, box: buildUpgradedBox(new Set([mk])) },
+        loadedCharts,
+        repCharts,
+        rep.weights,
+        members,
+        snaps,
+        undefined,
+        signal,
+        priorityBase + 50
+      ).then((ev) => ({ score: ev.score, sectionMetric: ev.sectionMetric }));
+      singleEvalCache.set(cacheKey, p);
+      return p;
+    };
+
+    // Pass 2A: Precompute `perParetoDeck` (0ms main-deck switching!)
+    const perParetoDeckEntries = await Promise.all(
+      paretoDecks.map(async (d) => {
+        const unmaxedInD = d.members.filter((mk) => allBandUnmaxedSet.has(mk));
+        const base = { score: d.score, sectionMetric: d.sectionMetric };
+        if (unmaxedInD.length === 0) {
+          return [
+            d.id,
+            {
+              baselineScore: d.score,
+              baselineSectionMetric: d.sectionMetric,
+              byMember: {},
+              allMaxed: null,
+            } satisfies DeckPrecomputedGrowth,
+          ] as const;
+        }
+        const [perMemberOuts, allMaxedOut] = await Promise.all([
+          Promise.all(
+            unmaxedInD.map(async (mk) => {
+              const ev = await evalDeckWithSingleMax(mk, d.members, d.snaps);
+              return [mk, this.buildImpactMetrics(base, ev)] as const;
+            })
+          ),
+          unmaxedInD.length >= 2
+            ? this.evaluateTeamBreakdown(
+                catalog,
+                { ...evalInput, box: buildUpgradedBox(new Set(unmaxedInD)) },
+                loadedCharts,
+                repCharts,
+                rep.weights,
+                d.members,
+                d.snaps,
+                undefined,
+                signal,
+                priorityBase + 50
+              ).then((ev) => this.buildImpactMetrics(base, ev))
+            : Promise.resolve(null),
+        ]);
+        const byMember: Record<string, GrowthImpactMetrics> = {};
+        for (const [mk, m] of perMemberOuts) byMember[mk] = m;
+        return [
+          d.id,
+          {
+            baselineScore: d.score,
+            baselineSectionMetric: d.sectionMetric,
+            byMember,
+            allMaxed:
+              allMaxedOut ?? (unmaxedInD.length === 1 ? byMember[unmaxedInD[0]] ?? null : null),
+          } satisfies DeckPrecomputedGrowth,
+        ] as const;
+      })
+    );
+
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+
+    const perParetoDeck: Record<string, DeckPrecomputedGrowth> = {};
+    for (const [did, data] of perParetoDeckEntries) perParetoDeck[did] = data;
+
+    // Pass 2B: Exact 1-card Pareto improvement analysis (`F_C` vs `F_0`) for each candidate
+    const lockedMemberSet = new Set<string>([
+      ...settings.requiredMembers,
+      ...(settings.leader ? [settings.leader] : []),
+      ...settings.bindings.map(([mk]) => mk),
+    ]);
+    const realBandMap = new Map(
+      input.box.members
+        .filter((m) => catalog.members[String(m.cardId)]?.bandId === bandId)
+        .map((m) => [m.key, m])
+    );
+
+    const satisfiesMissionMinimums = (
+      members: string[],
+      upgradedKey: string
+    ): boolean => {
+      const boxMap = new Map(realBandMap);
+      const up = boxMap.get(upgradedKey);
+      if (up) {
+        const card = catalog.members[String(up.cardId)];
+        if (card) boxMap.set(upgradedKey, applyMemberFullGrowth(up, progression.getMemberBounds(card)));
+      }
+      const gSum = analyzeDeckGekiso(catalog, members, boxMap, mission, unknownPolicy);
+      if (mission === 'just') return gSum.missionCount >= (settings.minMissionMembers[2] || 0);
+      if (mission === 'combo') return gSum.missionCount >= (settings.minMissionMembers[0] || 0);
+      const g = gSum.luckDetail?.gaugeCount ?? 0;
+      const p = gSum.luckDetail?.ptCount ?? 0;
+      return g >= (settings.minLuckGaugeMembers || 0) && p >= (settings.minLuckPtMembers || 0);
+    };
+
+    const SCORE_EPS = 300;
+    const METRIC_EPS = mission === 'luck' ? 1.0 : 0.1;
+    const maxCurrentMetric = Math.max(
+      1,
+      ...paretoDecks.map((d) => d.sectionMetric)
+    );
+
+    // 2D staircase hypervolume over normalized (score, sectionMetric) Pareto frontier
+    const computeHypervolume = (
+      pts: { score: number; sectionMetric: number }[],
+      rx: number,
+      ry: number
+    ): number => {
+      if (pts.length === 0) return 0;
+      const sorted = pts
+        .map((p) => ({
+          x: p.score / Math.max(1, currentBaseScore),
+          y: p.sectionMetric / maxCurrentMetric,
+        }))
+        .sort((a, b) => a.x - b.x || b.y - a.y);
+      let hv = 0;
+      let prevX = rx;
+      for (const p of sorted) {
+        const dx = p.x - prevX;
+        const dy = p.y - ry;
+        if (dx > 0 && dy > 0) hv += dx * dy;
+        if (p.x > prevX) prevX = p.x;
+      }
+      return hv;
+    };
+
+    const potentialAnalyses = await Promise.all(
+      candidateKeys.map(async (mk): Promise<PotentialMemberAnalysis | null> => {
+        const cardId = Number(mk.replace(/^m/, ''));
+        const card = catalog.members[String(cardId)];
+        if (!card) return null;
+
+        interface CandidateTestCase {
+          members: string[];
+          snaps: (string | null)[];
+          originDeck?: (typeof paretoDecks)[number];
+          replacedKey: string | null;
+        }
+
+        const testMap = new Map<string, CandidateTestCase>();
+        const addTestCase = (tc: CandidateTestCase) => {
+          const cid = deckCanonicalId(tc.members, tc.snaps);
+          const existing = testMap.get(cid);
+          if (!existing || (!existing.originDeck && tc.originDeck)) {
+            testMap.set(cid, tc);
+          }
+        };
+
+        // 1) Test against EVERY current Pareto deck (in-place upgrade or same-character swap)
+        for (const d of paretoDecks) {
+          if (d.members.includes(mk)) {
+            addTestCase({
+              members: d.members,
+              snaps: d.snaps,
+              originDeck: d,
+              replacedKey: null,
+            });
+            continue;
+          }
+          const replaceIdx = d.members.findIndex((dm) => {
+            const dc = catalog.members[String(Number(dm.replace(/^m/, '')))];
+            return dc && dc.characterId === card.characterId;
+          });
+          if (replaceIdx < 0) continue;
+          const oldKey = d.members[replaceIdx];
+          if (lockedMemberSet.has(oldKey)) continue;
+
+          const swapped = [...d.members];
+          swapped[replaceIdx] = mk;
+          if (!satisfiesMissionMinimums(swapped, mk)) continue;
+
+          addTestCase({
+            members: swapped,
+            snaps: d.snaps,
+            originDeck: d,
+            replacedKey: oldKey,
+          });
+
+          // If `mk` was Leader in virtual Pareto and leader isn't locked to another card, also test leader seat!
+          if (
+            replaceIdx !== 0 &&
+            virtualLeaderSet.has(mk) &&
+            (!settings.leader || settings.leader === mk)
+          ) {
+            const leaderM = [...swapped];
+            const leaderS = [...d.snaps];
+            [leaderM[0], leaderM[replaceIdx]] = [leaderM[replaceIdx], leaderM[0]];
+            [leaderS[0], leaderS[replaceIdx]] = [leaderS[replaceIdx], leaderS[0]];
+            addTestCase({
+              members: leaderM,
+              snaps: leaderS,
+              originDeck: d,
+              replacedKey: oldKey,
+            });
+          }
+        }
+
+        // 2) Also test up to 2 representative virtual Pareto decks containing `mk` under `boxOne`
+        //    (captures optimal snap/leader reassignment in 15ms with 100% constraint compliance!)
+        const virtualWithMk = virtualParetoEntries.filter((v) => v.members.includes(mk));
+        if (virtualWithMk.length > 0) {
+          const bestScoreV = virtualWithMk[0]; // sorted by score DESC
+          const bestMetricV = virtualWithMk[virtualWithMk.length - 1];
+          const pickedV =
+            bestScoreV.id === bestMetricV.id ? [bestScoreV] : [bestScoreV, bestMetricV];
+          for (const v of pickedV) {
+            const sameCharInBase = baseDeck.members.find((dm) => {
+              const dc = catalog.members[String(Number(dm.replace(/^m/, '')))];
+              return dc && dc.characterId === card.characterId && dm !== mk;
+            });
+            addTestCase({
+              members: v.members,
+              snaps: v.snaps,
+              originDeck: undefined,
+              replacedKey: sameCharInBase ?? null,
+            });
+          }
+        }
+
+        // Evaluate all unique test cases in parallel (reusing Pass 2A cache!)
+        const evaluated = await Promise.all(
+          [...testMap.values()].map(async (tc) => {
+            const ev = await evalDeckWithSingleMax(mk, tc.members, tc.snaps);
+            return { tc, score: ev.score, sectionMetric: ev.sectionMetric };
+          })
+        );
+
+        // Find points that strictly break past current Pareto frontier F_0
+        const breaking = evaluated.filter((q) => {
+          for (const p of paretoDecks) {
+            if (p.score >= q.score - SCORE_EPS && p.sectionMetric >= q.sectionMetric - METRIC_EPS) {
+              return false; // dominated by (or indistinguishable from) an existing Pareto point
+            }
+          }
+          return true;
+        });
+
+        if (breaking.length === 0) return null;
+
+        // Merge F_0 + breaking points and compute exact non-dominated frontier F_C
+        interface TaggedFrontierNode {
+          score: number;
+          sectionMetric: number;
+          isNew: boolean;
+          existingDeck?: (typeof paretoDecks)[number];
+          testCase?: CandidateTestCase;
+        }
+
+        const pool: TaggedFrontierNode[] = [
+          ...paretoDecks.map((d) => ({
+            score: d.score,
+            sectionMetric: d.sectionMetric,
+            isNew: false,
+            existingDeck: d,
+          })),
+          ...breaking.map((b) => ({
+            score: b.score,
+            sectionMetric: b.sectionMetric,
+            isNew: true,
+            testCase: b.tc,
+          })),
+        ];
+
+        const F_C: TaggedFrontierNode[] = [];
+        for (let i = 0; i < pool.length; i++) {
+          const a = pool[i];
+          let dominated = false;
+          for (let j = 0; j < pool.length; j++) {
+            if (i === j) continue;
+            const b = pool[j];
+            const geS = b.score >= a.score - 50;
+            const geM = b.sectionMetric >= a.sectionMetric - 0.05;
+            const gtEither = b.score > a.score + 50 || b.sectionMetric > a.sectionMetric + 0.05;
+            if (geS && geM && gtEither) {
+              dominated = true;
+              break;
+            }
+            // Deduplicate near-identical points (keep new point if tied with new, else keep earlier)
+            if (
+              Math.abs(b.score - a.score) <= 50 &&
+              Math.abs(b.sectionMetric - a.sectionMetric) <= 0.05 &&
+              j < i
+            ) {
+              dominated = true;
+              break;
+            }
+          }
+          if (!dominated) F_C.push(a);
+        }
+
+        F_C.sort((a, b) => b.score - a.score || a.sectionMetric - b.sectionMetric);
+        const survivingNew = F_C.filter((n) => n.isNew);
+        if (survivingNew.length === 0) return null;
+
+        // Classify improvements & attach origin coordinates for chart arrows
+        const improvedDeckIdSet = new Set<string>();
+        const improvements: ParetoImprovementDetail[] = [];
+        const improvedFrontier: ParetoFrontierPoint[] = F_C.map((node) => {
+          if (!node.isNew) {
+            return {
+              score: node.score,
+              sectionMetric: node.sectionMetric,
+              scoreLossPercent: calcLossPct(node.score),
+              label: node.existingDeck?.label,
+              originDeckId: node.existingDeck?.id,
+              isNewOrImproved: false,
+            };
+          }
+
+          // Check which existing F_0 decks this new point strictly dominates/upgrades
+          const dominatedExisting = paretoDecks.filter(
+            (p) =>
+              node.score >= p.score - 50 &&
+              node.sectionMetric >= p.sectionMetric - 0.05 &&
+              (node.score > p.score + SCORE_EPS || node.sectionMetric > p.sectionMetric + METRIC_EPS)
+          );
+          for (const dp of dominatedExisting) improvedDeckIdSet.add(dp.id);
+
+          const originD = node.testCase?.originDeck;
+          const primaryTarget =
+            (originD && dominatedExisting.some((d) => d.id === originD.id) ? originD : null) ??
+            dominatedExisting[0] ??
+            (originD &&
+            node.testCase?.replacedKey === null &&
+            (node.score > originD.score + SCORE_EPS ||
+              node.sectionMetric > originD.sectionMetric + METRIC_EPS)
+              ? originD
+              : null);
+
+          if (primaryTarget) {
+            improvedDeckIdSet.add(primaryTarget.id);
+            const imp = this.buildImpactMetrics(primaryTarget, node);
+            improvements.push({
+              kind: 'upgrade',
+              targetDeckId: primaryTarget.id,
+              targetLabel: primaryTarget.label,
+              replacedKey: node.testCase?.replacedKey ?? null,
+              score: node.score,
+              sectionMetric: node.sectionMetric,
+              scoreLossPercent: calcLossPct(node.score),
+              scoreDelta: imp.scoreDelta,
+              scoreGainPercent: imp.scoreGainPercent,
+              sectionDelta: imp.sectionDelta,
+              sectionGainPercent: imp.sectionGainPercent,
+            });
+            return {
+              score: node.score,
+              sectionMetric: node.sectionMetric,
+              scoreLossPercent: calcLossPct(node.score),
+              label: primaryTarget.label,
+              originDeckId: primaryTarget.id,
+              originLabel: primaryTarget.label,
+              originScore: primaryTarget.score,
+              originSectionMetric: primaryTarget.sectionMetric,
+              replacedKey: node.testCase?.replacedKey ?? null,
+              isNewOrImproved: true,
+            };
+          }
+
+          // Pure new non-dominated Pareto region (e.g., opens new middle tradeoff or extends max-section end)
+          const maxMetricDeck = paretoDecks.reduce((best, d) =>
+            d.sectionMetric > best.sectionMetric ? d : best
+          );
+          let refDeck = baseDeck;
+          if (node.score > baseDeck.score + SCORE_EPS) {
+            refDeck = baseDeck;
+          } else if (node.sectionMetric > maxMetricDeck.sectionMetric + METRIC_EPS) {
+            refDeck = maxMetricDeck;
+          } else {
+            let bestDist = Infinity;
+            for (const d of paretoDecks) {
+              const ds = (node.score - d.score) / Math.max(1, currentBaseScore);
+              const dm = (node.sectionMetric - d.sectionMetric) / maxCurrentMetric;
+              const dist = ds * ds + dm * dm;
+              if (dist < bestDist) {
+                bestDist = dist;
+                refDeck = d;
+              }
+            }
+          }
+          const imp = this.buildImpactMetrics(refDeck, node);
+          improvements.push({
+            kind: 'new-point',
+            targetDeckId: refDeck.id,
+            targetLabel: refDeck.label,
+            replacedKey: node.testCase?.replacedKey ?? null,
+            score: node.score,
+            sectionMetric: node.sectionMetric,
+            scoreLossPercent: calcLossPct(node.score),
+            scoreDelta: imp.scoreDelta,
+            scoreGainPercent: imp.scoreGainPercent,
+            sectionDelta: imp.sectionDelta,
+            sectionGainPercent: imp.sectionGainPercent,
+          });
+          return {
+            score: node.score,
+            sectionMetric: node.sectionMetric,
+            scoreLossPercent: calcLossPct(node.score),
+            label: '신규 파레토',
+            replacedKey: node.testCase?.replacedKey ?? null,
+            isNewOrImproved: true,
+          };
+        });
+
+        // Sort improvements: upgrades first (base #1 prioritized, then largest gain), then new points
+        improvements.sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === 'upgrade' ? -1 : 1;
+          const aBase = a.targetDeckId === baseDeck.id ? 1 : 0;
+          const bBase = b.targetDeckId === baseDeck.id ? 1 : 0;
+          if (aBase !== bBase) return bBase - aBase;
+          const magA = Math.max(0, a.scoreGainPercent) + Math.max(0, a.sectionGainPercent);
+          const magB = Math.max(0, b.scoreGainPercent) + Math.max(0, b.sectionGainPercent);
+          return magB - magA;
+        });
+
+        // Compute exact 2D Hypervolume gain (normalized)
+        const allNormPts = [...paretoDecks, ...F_C];
+        const minNormX = Math.min(
+          ...allNormPts.map((p) => p.score / Math.max(1, currentBaseScore))
+        );
+        const minNormY = Math.min(
+          ...allNormPts.map((p) => p.sectionMetric / maxCurrentMetric)
+        );
+        const rx = Math.max(0, minNormX - 0.08);
+        const ry = Math.max(0, minNormY - 0.08);
+        const hv0 = computeHypervolume(paretoDecks, rx, ry);
+        const hv1 = computeHypervolume(F_C, rx, ry);
+        const paretoGainScore = Math.max(0, Math.round((hv1 - hv0) * 100000) / 10);
+
+        let maxScoreDelta = 0;
+        let maxScoreGainPercent = 0;
+        let maxSectionDelta = 0;
+        let maxSectionGainPercent = 0;
+        for (const imp of improvements) {
+          if (imp.scoreDelta > maxScoreDelta) {
+            maxScoreDelta = imp.scoreDelta;
+            maxScoreGainPercent = imp.scoreGainPercent;
+          }
+          if (imp.sectionDelta > maxSectionDelta) {
+            maxSectionDelta = imp.sectionDelta;
+            maxSectionGainPercent = imp.sectionGainPercent;
+          }
+        }
+
+        const newFrontierPointCount = improvements.filter((x) => x.kind === 'new-point').length;
+
+        return {
+          memberKey: mk,
+          cardId,
+          inCurrentPareto: currentParetoMemberSet.has(mk),
+          inVirtualPareto: virtualParetoMemberSet.has(mk),
+          improvedFrontier,
+          improvements,
+          improvedDeckCount: improvedDeckIdSet.size,
+          newFrontierPointCount,
+          maxScoreDelta,
+          maxScoreGainPercent,
+          maxSectionDelta,
+          maxSectionGainPercent,
+          paretoGainScore,
+        } satisfies PotentialMemberAnalysis;
+      })
+    );
+
+    const potentialMembers = potentialAnalyses
+      .filter((x): x is PotentialMemberAnalysis => x !== null)
+      .sort(
+        (a, b) =>
+          b.paretoGainScore - a.paretoGainScore ||
+          b.maxScoreGainPercent + b.maxSectionGainPercent - (a.maxScoreGainPercent + a.maxSectionGainPercent)
+      );
+
+    return {
+      perParetoDeck,
+      virtualCeiling,
+      potentialMembers,
+      scannedUnmaxedCount: allBandUnmaxedSet.size,
+      elapsedMs: Math.round(performance.now() - t0),
     };
   }
 }

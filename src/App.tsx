@@ -48,9 +48,11 @@ import {
 import {
   buildDeckSelectionFromEntry,
   clampRuleMissionSettings,
+  deckCanonicalId,
   resolveSelectionAfterSweep,
 } from './haneoka/gekisoSweep';
 import { resolveJustWindow } from './haneoka/justSnaps';
+import { buildProgressionLookup, getMemberGrowthStatus } from './haneoka/progression';
 import { idbGet, idbSet } from './storage/db';
 import {
   compactResultsForCloud,
@@ -257,9 +259,20 @@ export default function App() {
     stage1Total: number;
     stage2Done: number;
     stage2Total: number;
+    stage3Done: number;
+    stage3Total: number;
     startedAt: number;
     elapsedMs: number;
-  }>({ stage1Done: 0, stage1Total: 0, stage2Done: 0, stage2Total: 0, startedAt: 0, elapsedMs: 0 });
+  }>({
+    stage1Done: 0,
+    stage1Total: 0,
+    stage2Done: 0,
+    stage2Total: 0,
+    stage3Done: 0,
+    stage3Total: 0,
+    startedAt: 0,
+    elapsedMs: 0,
+  });
   const batchAbortRef = useRef<AbortController | null>(null);
   const pendingChangesRef = useRef<BoxChangeEntry[]>([]);
   const pushTimerRef = useRef<number | null>(null);
@@ -402,6 +415,13 @@ export default function App() {
                     : 'idle'
                   : v.sweepStatus,
               sweepStageText: v.sweepStatus === 'running' ? undefined : v.sweepStageText,
+              growthStatus:
+                v.growthStatus === 'running'
+                  ? v.growthAnalysis
+                    ? 'done'
+                    : 'idle'
+                  : v.growthStatus,
+              growthStageText: v.growthStatus === 'running' ? undefined : v.growthStageText,
             };
           }
           setResults(cleaned);
@@ -446,6 +466,16 @@ export default function App() {
   const activeArena = useMemo(
     () => (catalog ? resolveActiveArena(catalog, server) : null),
     [catalog, server]
+  );
+
+  const progression = useMemo(
+    () => (catalog ? buildProgressionLookup(catalog) : null),
+    [catalog]
+  );
+
+  const ownedMemberByKey = useMemo(
+    () => new Map((box?.members ?? []).map((m) => [m.key, m])),
+    [box?.members]
   );
 
   const effectiveMusicType = attrOverride ?? activeArena?.musicType ?? 99;
@@ -713,6 +743,29 @@ export default function App() {
     [server, token, flushPushChanges]
   );
 
+  const handleFullGrowthMember = useCallback(
+    (
+      cardId: number,
+      bandId: BandId,
+      vals: { awake: number; level: number; liveSkillLevel: number; gekisoSkillLevel: number }
+    ) => {
+      handleApplyBoxEdits(
+        (prev) => ({
+          ...prev,
+          members: prev.members.map((m) => (m.cardId === cardId ? { ...m, ...vals } : m)),
+        }),
+        [
+          { key: `m.${cardId}.awk`, value: vals.awake },
+          { key: `m.${cardId}.lvl`, value: vals.level },
+          { key: `m.${cardId}.sk`, value: vals.liveSkillLevel },
+          { key: `m.${cardId}.gsk`, value: vals.gekisoSkillLevel },
+        ],
+        bandId
+      );
+    },
+    [handleApplyBoxEdits]
+  );
+
   // Compute current input hash for every one of the 15 rules (instant dirty detection!)
   const ruleHashes = useMemo(() => {
     const out = {} as Record<RuleId, string>;
@@ -794,11 +847,16 @@ export default function App() {
         const cfg = settingsSource[rid];
         return cfg.mode === 'score' && cfg.autoSweep;
       }).length;
+      const expectedStage3Total = hasUserBox
+        ? targetIds.filter((rid) => settingsSource[rid].scope !== 'theoretical').length
+        : 0;
       setBatchProgress({
         stage1Done: 0,
         stage1Total: targetIds.length,
         stage2Done: 0,
         stage2Total: expectedStage2Total,
+        stage3Done: 0,
+        stage3Total: expectedStage3Total,
         startedAt,
         elapsedMs: 0,
       });
@@ -846,6 +904,9 @@ export default function App() {
               sweepStageText: undefined,
               sweepEntries: undefined,
               sweepElapsedMs: undefined,
+              growthStatus: 'idle',
+              growthStageText: undefined,
+              growthAnalysis: undefined,
               selectedDeck: existing?.selectedDeck ?? null,
               selectedDeckUpdatedAt: existing?.selectedDeckUpdatedAt,
               selectionResolution: existing?.selectionResolution ?? null,
@@ -886,9 +947,11 @@ export default function App() {
 
         let stage1DoneCount = 0;
         let stage2DoneCount = 0;
+        let stage3DoneCount = 0;
 
-        // CONTINUOUS PIPELINE: Each rule runs Stage 1 (priority=0) and IMMEDIATELY transitions into its own
-        // Stage 2 (count/luck-gp priority=10, sections LPT priority=20..95) without waiting for other rules!
+        // CONTINUOUS 3-STAGE PIPELINE:
+        // Each rule flows 1 (priority=0) -> 2 (priority=5..100) -> 3 (priority=200+) immediately so
+        // tail idle workers stay saturated while Stage 1 & 2 tasks always pre-empt Stage 3 in waitQueue!
         await Promise.all(
           targetIds.map(async (rid) => {
             if (abortCtrl.signal.aborted) return;
@@ -896,6 +959,7 @@ export default function App() {
             const bandId = Number(bStr) as BandId;
             const cfg = settingsSource[rid];
             const plannedStage2 = cfg.mode === 'score' && cfg.autoSweep;
+            const plannedStage3 = hasUserBox && cfg.scope !== 'theoretical';
             const prevSel = prevSelections.get(rid) ?? null;
             const prevSnap = prevSnapshots.get(rid) ?? null;
             const resolvedReason: ChangeReason =
@@ -911,6 +975,9 @@ export default function App() {
             }));
 
             let baseHitForStage2: EngineHit | null = null;
+            let topHitForStage3: EngineHit | null = null;
+            let paretoEntriesForStage3: SweepDeckEntry[] = [];
+            let stage2Failed = false;
             try {
               const effBox = cfg.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
               const bandMembers = effBox.members.filter(
@@ -966,6 +1033,11 @@ export default function App() {
               );
 
               const willRunStage2 = Boolean(plannedStage2 && out.hits[0]);
+              if (out.hits[0]) {
+                topHitForStage3 = out.hits[0];
+              } else if (plannedStage3) {
+                setBatchProgress((p) => ({ ...p, stage3Total: Math.max(0, p.stage3Total - 1) }));
+              }
               if (willRunStage2) {
                 baseHitForStage2 = out.hits[0];
               } else if (plannedStage2) {
@@ -1017,6 +1089,9 @@ export default function App() {
                   sweepEntries: undefined,
                   baseSectionMetric: undefined,
                   baseSectionMetrics: undefined,
+                  growthStatus: 'idle',
+                  growthStageText: undefined,
+                  growthAnalysis: undefined,
                   selectedDeck: deferSelectionToStage2 ? prevSel : null,
                   selectedDeckUpdatedAt: existing?.selectedDeckUpdatedAt,
                   selectionResolution: deferSelectionToStage2
@@ -1039,6 +1114,9 @@ export default function App() {
             } catch (err) {
               if (plannedStage2) {
                 setBatchProgress((p) => ({ ...p, stage2Total: Math.max(0, p.stage2Total - 1) }));
+              }
+              if (plannedStage3) {
+                setBatchProgress((p) => ({ ...p, stage3Total: Math.max(0, p.stage3Total - 1) }));
               }
               if ((err as Error)?.name === 'AbortError') {
                 setResults((prev) =>
@@ -1115,6 +1193,7 @@ export default function App() {
                   abortCtrl.signal
                 );
 
+                paretoEntriesForStage3 = sweepOut.sweepEntries.filter((e) => e.pareto);
                 setResults((prev) => {
                   const cur = prev[rid];
                   if (!cur) return prev;
@@ -1170,6 +1249,7 @@ export default function App() {
                   return next;
                 });
               } catch (err) {
+                stage2Failed = true;
                 if ((err as Error)?.name === 'AbortError') {
                   setResults((prev) =>
                     prev[rid]
@@ -1192,6 +1272,127 @@ export default function App() {
                 }));
               }
             }
+
+            // Immediately queue Stage 3 for this rule at LOW priority (200+) once its own Stage 2 finishes!
+            if (plannedStage3 && topHitForStage3 && !stage2Failed && !abortCtrl.signal.aborted) {
+              const stage3ParetoInput: SweepDeckEntry[] =
+                paretoEntriesForStage3.length > 0
+                  ? paretoEntriesForStage3
+                  : [
+                      {
+                        id: deckCanonicalId(topHitForStage3.members, topHitForStage3.snaps),
+                        label: '기준 1위',
+                        sources: ['기준 1위'],
+                        kind: 'base',
+                        members: [...topHitForStage3.members],
+                        snaps: [...topHitForStage3.snaps],
+                        power: topHitForStage3.power,
+                        score: topHitForStage3.score?.mean ?? topHitForStage3.key,
+                        scoreDelta: 0,
+                        scoreLossPercent: 0,
+                        sectionMetric: 0,
+                        sectionMetricGainPercent: 0,
+                        missionCount: 0,
+                        proven: true,
+                        pareto: true,
+                      },
+                    ];
+
+              setResults((prev) =>
+                prev[rid]
+                  ? {
+                      ...prev,
+                      [rid]: {
+                        ...prev[rid]!,
+                        growthStatus: 'running',
+                        growthStageText: '3단계 대기 중 (1·2단계 우선)…',
+                      },
+                    }
+                  : prev
+              );
+
+              try {
+                const growthAnalysis = await arenaEnginePool.solveRuleGrowth(
+                  catalog,
+                  {
+                    ruleId: rid,
+                    bandId,
+                    mission: mKey,
+                    musicType: effectiveMusicType,
+                    regulationId: activeArena?.regulationIdsByBand[bandId] ?? null,
+                    server,
+                    settings: cfg,
+                    box,
+                  },
+                  stage3ParetoInput,
+                  {
+                    onStage: (growthStageText) => {
+                      setResults((prev) =>
+                        prev[rid]
+                          ? { ...prev, [rid]: { ...prev[rid]!, growthStageText } }
+                          : prev
+                      );
+                    },
+                  },
+                  abortCtrl.signal,
+                  200
+                );
+
+                setResults((prev) => {
+                  const cur = prev[rid];
+                  if (!cur) return prev;
+                  const next = {
+                    ...prev,
+                    [rid]: {
+                      ...cur,
+                      growthStatus: 'done' as const,
+                      growthStageText: undefined,
+                      growthAnalysis,
+                    },
+                  };
+                  resultsRef.current = next;
+                  persistResults(server, next);
+                  return next;
+                });
+              } catch (err) {
+                if ((err as Error)?.name === 'AbortError') {
+                  setResults((prev) =>
+                    prev[rid]
+                      ? {
+                          ...prev,
+                          [rid]: {
+                            ...prev[rid]!,
+                            growthStatus: prev[rid]!.growthAnalysis ? 'done' : 'idle',
+                            growthStageText: undefined,
+                          },
+                        }
+                      : prev
+                  );
+                  return;
+                }
+                setResults((prev) =>
+                  prev[rid]
+                    ? {
+                        ...prev,
+                        [rid]: {
+                          ...prev[rid]!,
+                          growthStatus: 'error',
+                          growthStageText: undefined,
+                        },
+                      }
+                    : prev
+                );
+              } finally {
+                stage3DoneCount++;
+                setBatchProgress((p) => ({
+                  ...p,
+                  stage3Done: stage3DoneCount,
+                  elapsedMs: Math.round(performance.now() - p.startedAt),
+                }));
+              }
+            } else if (plannedStage3 && stage2Failed) {
+              setBatchProgress((p) => ({ ...p, stage3Total: Math.max(0, p.stage3Total - 1) }));
+            }
           })
         );
       } finally {
@@ -1203,7 +1404,121 @@ export default function App() {
         }
       }
     },
-    [catalog, box, manifest, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults, scheduleGhPush, workerSetting]
+    [catalog, box, hasUserBox, manifest, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, persistResults, scheduleGhPush, workerSetting]
+  );
+
+  // Run Stage 3 on a single already-solved rule (e.g. from older IndexedDB cache or manual refresh in modal)
+  const runStage3ForRule = useCallback(
+    async (rid: RuleId) => {
+      if (!catalog || !box || !hasUserBox) return;
+      const curRes = resultsRef.current[rid];
+      const cfg = ruleSettingsRef.current[rid];
+      if (
+        !curRes ||
+        curRes.status !== 'done' ||
+        !curRes.hits?.[0] ||
+        cfg.scope === 'theoretical' ||
+        curRes.growthStatus === 'running'
+      ) {
+        return;
+      }
+      const paretoEntries = (curRes.sweepEntries ?? []).filter((e) => e.pareto);
+      const topHit = curRes.hits[0];
+      const paretoInput: SweepDeckEntry[] =
+        paretoEntries.length > 0
+          ? paretoEntries
+          : [
+              {
+                id: deckCanonicalId(topHit.members, topHit.snaps),
+                label: '기준 1위',
+                sources: ['기준 1위'],
+                kind: 'base',
+                members: [...topHit.members],
+                snaps: [...topHit.snaps],
+                power: topHit.power,
+                score: topHit.score?.mean ?? topHit.key,
+                scoreDelta: 0,
+                scoreLossPercent: 0,
+                sectionMetric: curRes.baseSectionMetric ?? 0,
+                sectionMetricGainPercent: 0,
+                missionCount: 0,
+                proven: curRes.proven,
+                pareto: true,
+              },
+            ];
+
+      setResults((prev) =>
+        prev[rid]
+          ? {
+              ...prev,
+              [rid]: {
+                ...prev[rid]!,
+                growthStatus: 'running',
+                growthStageText: '3단계 잠재력 분석 준비 중…',
+              },
+            }
+          : prev
+      );
+
+      try {
+        const growthAnalysis = await arenaEnginePool.solveRuleGrowth(
+          catalog,
+          {
+            ruleId: rid,
+            bandId: curRes.bandId,
+            mission: curRes.mission,
+            musicType: curRes.musicType,
+            regulationId: activeArena?.regulationIdsByBand[curRes.bandId] ?? null,
+            server,
+            settings: cfg,
+            box,
+          },
+          paretoInput,
+          {
+            onStage: (growthStageText) => {
+              setResults((prev) =>
+                prev[rid] ? { ...prev, [rid]: { ...prev[rid]!, growthStageText } } : prev
+              );
+            },
+          },
+          undefined,
+          160
+        );
+
+        setResults((prev) => {
+          const cur = prev[rid];
+          if (!cur) return prev;
+          const next = {
+            ...prev,
+            [rid]: {
+              ...cur,
+              growthStatus: 'done' as const,
+              growthStageText: undefined,
+              growthAnalysis,
+            },
+          };
+          resultsRef.current = next;
+          persistResults(server, next);
+          scheduleGhPush(1200);
+          return next;
+        });
+      } catch (err) {
+        console.warn('[runStage3ForRule] failed:', err);
+        setResults((prev) =>
+          prev[rid]
+            ? {
+                ...prev,
+                [rid]: {
+                  ...prev[rid]!,
+                  growthStatus: prev[rid]!.growthAnalysis ? 'done' : 'error',
+                  growthStageText: undefined,
+                },
+              }
+            : prev
+        );
+      }
+    },
+    [catalog, box, hasUserBox, activeArena, server, persistResults, scheduleGhPush]
   );
 
   const handleStopBatch = () => {
@@ -1631,8 +1946,10 @@ export default function App() {
               </div>
 
               {batchRunning && (() => {
-                const totalUnits = batchProgress.stage1Total + batchProgress.stage2Total;
-                const doneUnits = batchProgress.stage1Done + batchProgress.stage2Done;
+                const totalUnits =
+                  batchProgress.stage1Total + batchProgress.stage2Total + batchProgress.stage3Total;
+                const doneUnits =
+                  batchProgress.stage1Done + batchProgress.stage2Done + batchProgress.stage3Done;
                 const pct = totalUnits > 0 ? Math.max(4, Math.round((doneUnits / totalUnits) * 100)) : 0;
                 return (
                   <div className="progress-bar-wrap">
@@ -1644,6 +1961,9 @@ export default function App() {
                         1단계 {batchProgress.stage1Done}/{batchProgress.stage1Total}
                         {batchProgress.stage2Total > 0
                           ? ` · 2단계 ${batchProgress.stage2Done}/${batchProgress.stage2Total}`
+                          : ''}
+                        {batchProgress.stage3Total > 0
+                          ? ` · 3단계 잠재력 ${batchProgress.stage3Done}/${batchProgress.stage3Total}`
                           : ''}{' '}
                         완료 (병렬 {arenaEnginePool.workerCount}워커 파이프라인 가동 중)
                       </span>
@@ -1739,6 +2059,42 @@ export default function App() {
                       const displayGainPct =
                         activeSweepEntry?.sectionMetricGainPercent ??
                         activeSel?.snapshot.sectionMetricGainPercent;
+                      const unmaxedMainCount =
+                        hasUserBox &&
+                        cfg.scope !== 'theoretical' &&
+                        progression &&
+                        displayMembers?.length
+                          ? displayMembers.reduce((cnt, mk) => {
+                              const owned = ownedMemberByKey.get(mk);
+                              const card = owned ? catalog.members[String(owned.cardId)] : undefined;
+                              if (!owned || !card) return cnt;
+                              return getMemberGrowthStatus(owned, progression.getMemberBounds(card))
+                                .isFullGrowth
+                                ? cnt
+                                : cnt + 1;
+                            }, 0)
+                          : 0;
+                      const externalPotentialCount =
+                        hasUserBox &&
+                        cfg.scope !== 'theoretical' &&
+                        res?.growthAnalysis &&
+                        displayMembers?.length
+                          ? (() => {
+                              const activeSet = new Set(displayMembers);
+                              return res.growthAnalysis.potentialMembers.filter((p) => {
+                                if (activeSet.has(p.memberKey)) return false;
+                                const owned = ownedMemberByKey.get(p.memberKey);
+                                const card = owned
+                                  ? catalog.members[String(owned.cardId)]
+                                  : undefined;
+                                if (!owned || !card || !progression) return false;
+                                return !getMemberGrowthStatus(
+                                  owned,
+                                  progression.getMemberBounds(card)
+                                ).isFullGrowth;
+                              }).length;
+                            })()
+                          : 0;
                       const isTodayRule =
                         todayMissions &&
                         todayMissions.every((code) => code === missionKeyToCode(m.key));
@@ -1833,6 +2189,32 @@ export default function App() {
                               {!isRunning && isDirty && res?.hits?.length ? (
                                 <span className="badge badge--muted">재계산 필요</span>
                               ) : null}
+                              {!isRunning && unmaxedMainCount > 0 && (
+                                <span
+                                  className="badge badge--growth tabular"
+                                  title="현재 메인 덱 중 미육성(각성 제외) 멤버 수 — 클릭해 육성 추천 보기"
+                                >
+                                  미육성 {unmaxedMainCount}
+                                </span>
+                              )}
+                              {!isRunning && !isSweeping && res?.growthStatus === 'running' && (
+                                <span
+                                  className="badge badge--muted"
+                                  title={res.growthStageText || '3단계 잠재력 분석 중'}
+                                >
+                                  <Loader2 size={9} className="spin" /> 3단계
+                                </span>
+                              )}
+                              {!isRunning &&
+                                res?.growthStatus === 'done' &&
+                                externalPotentialCount > 0 && (
+                                  <span
+                                    className="badge badge--potential tabular"
+                                    title="메인 덱 외 풀육성 시 파레토를 개선하는 잠재력 멤버 수"
+                                  >
+                                    잠재력 +{externalPotentialCount}
+                                  </span>
+                                )}
                               {hasUnreadDiff && (
                                 <span className="badge badge--changed">
                                   <Sparkles size={10} /> 덱 변경됨
@@ -2137,15 +2519,21 @@ export default function App() {
       )}
 
       {/* Rule Detail + Deck Diff Modal */}
-      {catalog && detailRuleId && results[detailRuleId] && (
+      {catalog && box && detailRuleId && results[detailRuleId] && (
         <RuleDetailModal
           catalog={catalog}
+          server={server}
+          box={box}
+          hasUserBox={hasUserBox}
+          regulationId={activeArena?.regulationIdsByBand[results[detailRuleId]!.bandId] ?? null}
           result={results[detailRuleId]!}
           settings={ruleSettings[detailRuleId]}
           onClose={() => setDetailRuleId(null)}
           onAcknowledgeDiff={() => acknowledgeDiff(detailRuleId)}
           onAdoptDeck={(entry) => handleAdoptParetoDeck(detailRuleId, entry)}
           onRevertToBase={() => handleRevertToBase(detailRuleId)}
+          onFullGrowthMember={handleFullGrowthMember}
+          onRunStage3={() => runStage3ForRule(detailRuleId)}
           onOpenSettings={() => {
             const r = results[detailRuleId]!;
             setDetailRuleId(null);

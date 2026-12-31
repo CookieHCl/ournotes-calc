@@ -83,6 +83,7 @@ export function compactResultsForCloud(
       ...r,
       stageText: undefined,
       sweepStageText: undefined,
+      growthStageText: undefined,
       hits: r.hits.map((h) => ({
         ...h,
         score: h.score

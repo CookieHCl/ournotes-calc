@@ -1,4 +1,97 @@
-import type { CatalogMember, CatalogSnap, HaneokaCatalog } from '../types';
+import type { BoxMember, CatalogMember, CatalogSnap, HaneokaCatalog } from '../types';
+
+export type MemberGrowthField = 'awake' | 'level' | 'liveSkillLevel' | 'gekisoSkillLevel';
+
+export interface MemberGrowthFieldStatus {
+  field: MemberGrowthField;
+  label: string;
+  current: number | null;
+  max: number;
+  isMax: boolean;
+}
+
+export interface MemberGrowthStatus {
+  /** True when 특훈(awake) + 레벨(level) + 라이브Sk + 격주Sk are all MAX (각성 rank excluded!) */
+  isFullGrowth: boolean;
+  fields: MemberGrowthFieldStatus[];
+  incompleteFields: MemberGrowthFieldStatus[];
+  maxValues: {
+    awake: number;
+    level: number;
+    liveSkillLevel: number;
+    gekisoSkillLevel: number;
+  };
+}
+
+/**
+ * Evaluates a member card's growth status under the canonical full-growth rule:
+ * 특훈(awake) + 레벨(level) + 라이브 스킬 + 격주 스킬 = MAX (각성 rank excluded).
+ */
+export function getMemberGrowthStatus(
+  owned: BoxMember,
+  bounds: MemberProgressionBounds
+): MemberGrowthStatus {
+  const maxValues = {
+    awake: bounds.maxAwake,
+    level: bounds.maxLevelAtMaxAwake,
+    liveSkillLevel: bounds.maxLiveSkill,
+    gekisoSkillLevel: bounds.maxGekisoSkill,
+  };
+  const fields: MemberGrowthFieldStatus[] = [
+    {
+      field: 'awake',
+      label: '특훈',
+      current: owned.awake,
+      max: maxValues.awake,
+      isMax: owned.awake === maxValues.awake,
+    },
+    {
+      field: 'level',
+      label: '레벨',
+      current: owned.level,
+      max: maxValues.level,
+      isMax: owned.level === maxValues.level,
+    },
+    {
+      field: 'liveSkillLevel',
+      label: '라이브Sk',
+      current: owned.liveSkillLevel,
+      max: maxValues.liveSkillLevel,
+      isMax: owned.liveSkillLevel === maxValues.liveSkillLevel,
+    },
+    {
+      field: 'gekisoSkillLevel',
+      label: '격주Sk',
+      current: owned.gekisoSkillLevel,
+      max: maxValues.gekisoSkillLevel,
+      isMax: owned.gekisoSkillLevel === maxValues.gekisoSkillLevel,
+    },
+  ];
+  const incompleteFields = fields.filter((f) => !f.isMax);
+  return {
+    isFullGrowth: incompleteFields.length === 0,
+    fields,
+    incompleteFields,
+    maxValues,
+  };
+}
+
+/**
+ * Returns a copy of `owned` with 특훈·레벨·라이브Sk·격주Sk set to MAX,
+ * explicitly preserving current 각성(rank).
+ */
+export function applyMemberFullGrowth(
+  owned: BoxMember,
+  bounds: MemberProgressionBounds
+): BoxMember {
+  return {
+    ...owned,
+    awake: bounds.maxAwake,
+    level: bounds.maxLevelAtMaxAwake,
+    liveSkillLevel: bounds.maxLiveSkill,
+    gekisoSkillLevel: bounds.maxGekisoSkill,
+  };
+}
 
 export interface MemberProgressionBounds {
   minAwake: number;

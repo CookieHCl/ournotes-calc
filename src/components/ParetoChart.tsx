@@ -1,6 +1,16 @@
 import React, { useId, useMemo, useState } from 'react';
-import { Check, Pin, RotateCcw } from 'lucide-react';
-import type { MissionKey, SweepDeckEntry } from '../types';
+import { Check, Pin, RotateCcw, Sparkles, X } from 'lucide-react';
+import type { MissionKey, ParetoFrontierPoint, SweepDeckEntry } from '../types';
+
+export interface ParetoOverlayPreview {
+  memberKey: string;
+  title: string;
+  points: ParetoFrontierPoint[];
+  /** Optional resolver for replaced card key -> localized name */
+  resolveCardName?: (key: string | null | undefined) => string;
+  /** Optional fallback lookup for replacedKey by originDeckId (for older cached results) */
+  replacedByDeckId?: Record<string, string | null>;
+}
 
 interface ParetoChartProps {
   entries: SweepDeckEntry[];
@@ -12,6 +22,13 @@ interface ParetoChartProps {
   adoptedId: string | null;
   dominatorIds?: string[];
   previousDeckId?: string | null;
+  xMode?: 'loss' | 'score';
+  onXModeChange?: (mode: 'loss' | 'score') => void;
+  showCeiling?: boolean;
+  onShowCeilingChange?: (show: boolean) => void;
+  ceilingPoints?: ParetoFrontierPoint[];
+  overlayPreview?: ParetoOverlayPreview | null;
+  onClearOverlay?: () => void;
   onHover: (id: string | null) => void;
   onSelect: (id: string) => void;
   onAdopt: (entry: SweepDeckEntry) => void;
@@ -29,6 +46,23 @@ const fmtMetric = (mission: MissionKey, n: number) => {
   if (!Number.isFinite(n)) return '—';
   if (mission === 'luck') return `${Math.round(n).toLocaleString('ko-KR')}pt`;
   return n >= 1000 ? Math.round(n).toLocaleString('ko-KR') : n.toFixed(1);
+};
+
+const fmtSignedInt = (n: number) => {
+  const r = Math.round(n);
+  if (r === 0) return '±0';
+  return `${r > 0 ? '+' : ''}${r.toLocaleString('ko-KR')}`;
+};
+
+const fmtSignedMetric = (mission: MissionKey, delta: number) => {
+  if (mission === 'luck') {
+    const r = Math.round(delta);
+    if (r === 0) return '±0pt';
+    return `${r > 0 ? '+' : ''}${r.toLocaleString('ko-KR')}pt`;
+  }
+  const r = Math.round(delta * 10) / 10;
+  if (Math.abs(r) < 0.05) return '±0';
+  return `${r > 0 ? '+' : ''}${r.toFixed(1)}`;
 };
 
 function kindColor(entry: SweepDeckEntry): string {
@@ -49,14 +83,37 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
   adoptedId,
   dominatorIds,
   previousDeckId,
+  xMode: controlledXMode,
+  onXModeChange,
+  showCeiling: controlledShowCeiling,
+  onShowCeilingChange,
+  ceilingPoints,
+  overlayPreview,
+  onClearOverlay,
   onHover,
   onSelect,
   onAdopt,
 }) => {
   const gradId = useId();
-  const [xMode, setXMode] = useState<'loss' | 'score'>('loss');
+  const arrowMarkerId = useId();
+  const [internalXMode, setInternalXMode] = useState<'loss' | 'score'>('loss');
+  const xMode = controlledXMode ?? internalXMode;
+  const setXMode = (m: 'loss' | 'score') => {
+    setInternalXMode(m);
+    onXModeChange?.(m);
+  };
   const [showDominated, setShowDominated] = useState(true);
+  const [internalShowCeiling, setInternalShowCeiling] = useState(false);
+  const showCeiling = controlledShowCeiling ?? internalShowCeiling;
+  const setShowCeiling = (v: boolean) => {
+    setInternalShowCeiling(v);
+    onShowCeilingChange?.(v);
+  };
+  const [hoveredSpecial, setHoveredSpecial] = useState<
+    { kind: 'overlay'; idx: number } | { kind: 'ceiling'; idx: number } | null
+  >(null);
   const dominatorSet = useMemo(() => new Set(dominatorIds ?? []), [dominatorIds]);
+  const hasCeiling = Boolean(ceilingPoints && ceilingPoints.length > 0);
 
   const paretoEntries = useMemo(() => entries.filter((e) => e.pareto), [entries]);
   const dominatedEntries = useMemo(() => entries.filter((e) => !e.pareto), [entries]);
@@ -88,11 +145,148 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
     yTicks,
     frontierPath,
     areaPath,
+    ceilingPath,
+    overlayPath,
+    overlayPointsPx,
+    ceilingPointsPx,
+    changedCeilingCount,
     baseY,
     labelOffsets,
   } = useMemo(() => {
+    const baseScoreForLoss =
+      paretoEntries.find((e) => e.kind === 'base')?.score ?? paretoEntries[0]?.score ?? 0;
+    const toLoss = (sc: number) =>
+      baseScoreForLoss > 0
+        ? Math.round(((baseScoreForLoss - sc) / baseScoreForLoss) * 10000) / 100
+        : 0;
+
+    // Client-side diff of `ceilingPoints` vs current `paretoEntries` (0ms, zero extra WASM calls!):
+    // Keep only truly improved/new ceiling points marked `isChanged = true`, and merge with current
+    // Pareto so the full-growth curve is guaranteed monotonic >= current Pareto.
+    const SCORE_EPS = 300;
+    const METRIC_EPS = mission === 'luck' ? 1.0 : 0.1;
+
+    interface ResolvedCeilingNode {
+      p: ParetoFrontierPoint;
+      isChanged: boolean;
+      originLabel?: string;
+      originScore?: number;
+      originSectionMetric?: number;
+    }
+
+    const resolvedCeilingNodes: ResolvedCeilingNode[] = [];
+    if (ceilingPoints?.length) {
+      const breaking = ceilingPoints.filter((cp) => {
+        for (const e of paretoEntries) {
+          if (e.score >= cp.score - SCORE_EPS && e.sectionMetric >= cp.sectionMetric - METRIC_EPS) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      if (breaking.length > 0) {
+        type PoolNode = {
+          score: number;
+          sectionMetric: number;
+          scoreLossPercent: number;
+          label?: string;
+          isChanged: boolean;
+        };
+        const pool: PoolNode[] = [
+          ...paretoEntries.map((e) => ({
+            score: e.score,
+            sectionMetric: e.sectionMetric,
+            scoreLossPercent: e.scoreLossPercent,
+            label: e.label,
+            isChanged: false,
+          })),
+          ...breaking.map((b) => ({
+            score: b.score,
+            sectionMetric: b.sectionMetric,
+            scoreLossPercent: b.scoreLossPercent,
+            label: b.label,
+            isChanged: true,
+          })),
+        ];
+
+        for (let i = 0; i < pool.length; i++) {
+          const a = pool[i];
+          let dominated = false;
+          for (let j = 0; j < pool.length; j++) {
+            if (i === j) continue;
+            const b = pool[j];
+            const geS = b.score >= a.score - 50;
+            const geM = b.sectionMetric >= a.sectionMetric - 0.05;
+            const gtEither = b.score > a.score + 50 || b.sectionMetric > a.sectionMetric + 0.05;
+            if (geS && geM && gtEither) {
+              dominated = true;
+              break;
+            }
+            if (
+              Math.abs(b.score - a.score) <= 50 &&
+              Math.abs(b.sectionMetric - a.sectionMetric) <= 0.05 &&
+              j < i
+            ) {
+              dominated = true;
+              break;
+            }
+          }
+          if (!dominated) {
+            let originLabel: string | undefined;
+            let originScore: number | undefined;
+            let originSectionMetric: number | undefined;
+            if (a.isChanged) {
+              const dominatedOrig = paretoEntries.find(
+                (e) =>
+                  a.score >= e.score - 50 &&
+                  a.sectionMetric >= e.sectionMetric - 0.05 &&
+                  (a.score > e.score + SCORE_EPS || a.sectionMetric > e.sectionMetric + METRIC_EPS)
+              );
+              if (dominatedOrig) {
+                originLabel = dominatedOrig.label;
+                originScore = dominatedOrig.score;
+                originSectionMetric = dominatedOrig.sectionMetric;
+              }
+            }
+            resolvedCeilingNodes.push({
+              p: {
+                score: a.score,
+                sectionMetric: a.sectionMetric,
+                scoreLossPercent: a.scoreLossPercent,
+                label: a.label,
+                isNewOrImproved: a.isChanged,
+                originLabel,
+                originScore,
+                originSectionMetric,
+              },
+              isChanged: a.isChanged,
+              originLabel,
+              originScore,
+              originSectionMetric,
+            });
+          }
+        }
+      }
+    }
+
+    const changedCeilCnt = resolvedCeilingNodes.filter((n) => n.isChanged).length;
+
     const xs = visibleEntries.map((e) => (xMode === 'loss' ? e.scoreLossPercent : e.score));
     const ys = visibleEntries.map((e) => e.sectionMetric);
+
+    if (showCeiling && resolvedCeilingNodes.length > 0) {
+      for (const n of resolvedCeilingNodes) {
+        xs.push(xMode === 'loss' ? n.p.scoreLossPercent : n.p.score);
+        ys.push(n.p.sectionMetric);
+      }
+    }
+    if (overlayPreview?.points?.length) {
+      for (const p of overlayPreview.points) {
+        xs.push(xMode === 'loss' ? p.scoreLossPercent : p.score);
+        ys.push(p.sectionMetric);
+      }
+    }
 
     let minX = xs.length ? Math.min(...xs) : 0;
     let maxX = xs.length ? Math.max(...xs) : 10;
@@ -103,7 +297,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       minX = Math.min(0, minX);
       if (maxX - minX < 2) maxX = minX + 10;
       const xPad = (maxX - minX) * 0.08;
-      minX = Math.min(0, minX - (minX < 0 ? xPad : 0));
+      minX = minX < 0 ? minX - xPad : 0;
       maxX = maxX + xPad;
     } else {
       const spanX = Math.max(1, maxX - minX);
@@ -147,6 +341,49 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
         ? `${lineD} L${pts[pts.length - 1].x.toFixed(1)},${(padT + plotH).toFixed(1)} L${pts[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} Z`
         : '';
 
+    const ceilPts =
+      showCeiling && resolvedCeilingNodes.length > 0
+        ? [...resolvedCeilingNodes]
+            .sort((a, b) =>
+              xMode === 'loss'
+                ? a.p.scoreLossPercent - b.p.scoreLossPercent
+                : a.p.score - b.p.score
+            )
+            .map((n) => ({
+              p: n.p,
+              isChanged: n.isChanged,
+              x: mapX(xMode === 'loss' ? n.p.scoreLossPercent : n.p.score),
+              y: mapY(n.p.sectionMetric),
+            }))
+        : [];
+    const ceilD =
+      ceilPts.length >= 2
+        ? ceilPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ')
+        : '';
+
+    const ovPts =
+      overlayPreview?.points?.length
+        ? [...overlayPreview.points]
+            .sort((a, b) =>
+              xMode === 'loss' ? a.scoreLossPercent - b.scoreLossPercent : a.score - b.score
+            )
+            .map((p) => ({
+              p,
+              x: mapX(xMode === 'loss' ? p.scoreLossPercent : p.score),
+              y: mapY(p.sectionMetric),
+              originX:
+                typeof p.originScore === 'number'
+                  ? mapX(xMode === 'loss' ? toLoss(p.originScore) : p.originScore)
+                  : null,
+              originY:
+                typeof p.originSectionMetric === 'number' ? mapY(p.originSectionMetric) : null,
+            }))
+        : [];
+    const ovD =
+      ovPts.length >= 2
+        ? ovPts.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' ')
+        : '';
+
     const base = paretoEntries.find((e) => e.kind === 'base');
     const bY = base ? mapY(base.sectionMetric) : null;
 
@@ -182,10 +419,15 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       yTicks: yTickArr,
       frontierPath: lineD,
       areaPath: areaD,
+      ceilingPath: ceilD,
+      overlayPath: ovD,
+      overlayPointsPx: ovPts,
+      ceilingPointsPx: ceilPts,
+      changedCeilingCount: changedCeilCnt,
       baseY: bY,
       labelOffsets: offsets,
     };
-  }, [visibleEntries, paretoEntries, xMode, plotW, plotH]);
+  }, [visibleEntries, paretoEntries, mission, xMode, plotW, plotH, showCeiling, ceilingPoints, overlayPreview]);
 
   const activeEntry = useMemo(() => {
     if (hoveredId) {
@@ -203,14 +445,30 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
     return paretoEntries[paretoEntries.length - 1] ?? paretoEntries[0] ?? null;
   }, [hoveredId, selectedId, adoptedId, entries, paretoEntries]);
 
-  if (!entries.length) return null;
+  const activeOverlayHover = useMemo(() => {
+    if (!hoveredSpecial || hoveredSpecial.kind !== 'overlay' || !overlayPreview) return null;
+    const item = overlayPointsPx[hoveredSpecial.idx];
+    return item && item.p.isNewOrImproved ? item : null;
+  }, [hoveredSpecial, overlayPreview, overlayPointsPx]);
 
-  const activePx = activeEntry
+  const activeCeilingHover = useMemo(() => {
+    if (!hoveredSpecial || hoveredSpecial.kind !== 'ceiling' || !showCeiling) return null;
+    const item = ceilingPointsPx[hoveredSpecial.idx];
+    return item && item.isChanged ? item : null;
+  }, [hoveredSpecial, showCeiling, ceilingPointsPx]);
+
+  const crosshairPx = activeOverlayHover
+    ? { x: activeOverlayHover.x, y: activeOverlayHover.y }
+    : activeCeilingHover
+    ? { x: activeCeilingHover.x, y: activeCeilingHover.y }
+    : hoveredId && activeEntry
     ? {
         x: xToPx(xMode === 'loss' ? activeEntry.scoreLossPercent : activeEntry.score),
         y: yToPx(activeEntry.sectionMetric),
       }
     : null;
+
+  if (!entries.length) return null;
 
   return (
     <div className="pareto-chart-card">
@@ -254,6 +512,37 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
               지배 후보 ({dominatedEntries.length})
             </label>
           )}
+          {hasCeiling && (
+            <label
+              className="pareto-legend-item"
+              style={{
+                cursor: changedCeilingCount > 0 ? 'pointer' : 'default',
+                userSelect: 'none',
+                color: showCeiling && changedCeilingCount > 0 ? '#f8fafc' : undefined,
+                opacity: changedCeilingCount > 0 ? 1 : 0.55,
+              }}
+              title={
+                changedCeilingCount > 0
+                  ? `이 밴드 보유 멤버 전원을 각성 유지 풀육성했을 때 개선되는 파레토 지점 (${changedCeilingCount}곳)`
+                  : '현재 파레토가 이미 전원 풀육성(각성 유지) 최대치에 도달했습니다'
+              }
+            >
+              <input
+                type="checkbox"
+                checked={showCeiling && changedCeilingCount > 0}
+                disabled={changedCeilingCount === 0}
+                onChange={(e) => setShowCeiling(e.target.checked)}
+                style={{ margin: 0 }}
+              />
+              <span
+                className="pareto-swatch-square"
+                style={{
+                  borderColor: '#f8fafc',
+                }}
+              />
+              전원 풀육성{changedCeilingCount === 0 ? ' (이미 최대)' : ''}
+            </label>
+          )}
         </div>
 
         <div className="seg-group" style={{ padding: 2 }}>
@@ -276,18 +565,48 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
         </div>
       </div>
 
+      {overlayPreview && (
+        <div className="pareto-overlay-banner">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <Sparkles size={13} color="#fb7185" />
+            <span>
+              개선 비교 중: <strong>{overlayPreview.title}</strong> 1명 풀육성 시 파레토 변화 (코랄 점선 · ◆ 화살표)
+            </span>
+          </span>
+          {onClearOverlay && (
+            <button type="button" className="btn btn--xs" onClick={onClearOverlay}>
+              <X size={11} /> 비교 해제
+            </button>
+          )}
+        </div>
+      )}
+
       <svg
         className="pareto-svg"
         viewBox={`0 0 ${W} ${H}`}
         role="img"
         aria-label={`${missionLabel} 파레토 트레이드오프 그래프`}
-        onMouseLeave={() => onHover(null)}
+        onMouseLeave={() => {
+          onHover(null);
+          setHoveredSpecial(null);
+        }}
       >
         <defs>
           <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={missionColor} stopOpacity="0.22" />
             <stop offset="100%" stopColor={missionColor} stopOpacity="0.01" />
           </linearGradient>
+          <marker
+            id={arrowMarkerId}
+            viewBox="0 0 10 10"
+            refX="7"
+            refY="5"
+            markerWidth="5.5"
+            markerHeight="5.5"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#fb7185" />
+          </marker>
         </defs>
 
         {/* Horizontal grid lines + Y labels */}
@@ -395,30 +714,6 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
           />
         )}
 
-        {/* Hover crosshairs */}
-        {hoveredId && activePx && (
-          <g pointerEvents="none">
-            <line
-              x1={activePx.x}
-              y1={padT}
-              x2={activePx.x}
-              y2={padT + plotH}
-              stroke="rgba(248, 250, 252, 0.3)"
-              strokeDasharray="3 3"
-              strokeWidth={1}
-            />
-            <line
-              x1={padL}
-              y1={activePx.y}
-              x2={padL + plotW}
-              y2={activePx.y}
-              stroke="rgba(248, 250, 252, 0.3)"
-              strokeDasharray="3 3"
-              strokeWidth={1}
-            />
-          </g>
-        )}
-
         {/* Dominated points (rendered underneath Pareto points) */}
         {showDominated &&
           dominatedEntries.map((e) => {
@@ -429,7 +724,10 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
               <g
                 key={e.id}
                 style={{ cursor: 'pointer' }}
-                onMouseEnter={() => onHover(e.id)}
+                onMouseEnter={() => {
+                  setHoveredSpecial(null);
+                  onHover(e.id);
+                }}
                 onClick={() => onSelect(e.id)}
               >
                 <circle cx={cx} cy={cy} r={11} fill="transparent" />
@@ -461,7 +759,10 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
             <g
               key={e.id}
               style={{ cursor: 'pointer' }}
-              onMouseEnter={() => onHover(e.id)}
+              onMouseEnter={() => {
+                setHoveredSpecial(null);
+                onHover(e.id);
+              }}
               onClick={() => onSelect(e.id)}
             >
               <circle cx={cx} cy={cy} r={14} fill="transparent" />
@@ -532,10 +833,331 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
             </g>
           );
         })}
+
+        {/* Single-Member Upgrade Pareto Improvement Overlay (Coral Rose dashed curve + arrows + ◆ diamonds) */}
+        {overlayPreview && (
+          <g>
+            {overlayPath && (
+              <>
+                <path
+                  d={overlayPath}
+                  fill="none"
+                  stroke="#0b0e14"
+                  strokeWidth={4.6}
+                  strokeOpacity={0.6}
+                  strokeLinejoin="round"
+                  pointerEvents="none"
+                />
+                <path
+                  d={overlayPath}
+                  fill="none"
+                  stroke="#fb7185"
+                  strokeWidth={2.4}
+                  strokeDasharray="6 3.5"
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  pointerEvents="none"
+                />
+              </>
+            )}
+            {overlayPointsPx.map((pt, idx) => {
+              if (!pt.p.isNewOrImproved) return null;
+              const isOvHovered =
+                hoveredSpecial?.kind === 'overlay' && hoveredSpecial.idx === idx;
+              const hasArrow =
+                pt.originX !== null &&
+                pt.originY !== null &&
+                Math.hypot(pt.x - pt.originX, pt.y - pt.originY) > 6;
+              const dR = isOvHovered ? 7.2 : 5.8;
+              const hR = isOvHovered ? 12 : 9.6;
+              const diamondPts = `${pt.x},${pt.y - dR} ${pt.x + dR},${pt.y} ${pt.x},${pt.y + dR} ${pt.x - dR},${pt.y}`;
+              const haloPts = `${pt.x},${pt.y - hR} ${pt.x + hR},${pt.y} ${pt.x},${pt.y + hR} ${pt.x - hR},${pt.y}`;
+              return (
+                <g
+                  key={`ov-${idx}`}
+                  style={{ cursor: 'pointer' }}
+                  onMouseEnter={() => {
+                    onHover(null);
+                    setHoveredSpecial({ kind: 'overlay', idx });
+                  }}
+                >
+                  {hasArrow && (
+                    <line
+                      x1={pt.originX!}
+                      y1={pt.originY!}
+                      x2={pt.x}
+                      y2={pt.y}
+                      stroke="#fb7185"
+                      strokeWidth={isOvHovered ? 2.4 : 1.8}
+                      strokeOpacity={isOvHovered ? 1 : 0.9}
+                      markerEnd={`url(#${arrowMarkerId})`}
+                      pointerEvents="none"
+                    />
+                  )}
+                  <circle cx={pt.x} cy={pt.y} r={14} fill="transparent" />
+                  <polygon
+                    points={haloPts}
+                    fill={isOvHovered ? 'rgba(251, 113, 133, 0.28)' : 'rgba(251, 113, 133, 0.16)'}
+                    stroke="#fb7185"
+                    strokeWidth={isOvHovered ? 1.6 : 1.1}
+                  />
+                  <polygon
+                    points={diamondPts}
+                    fill="#fb7185"
+                    stroke="#0b0e14"
+                    strokeWidth={1.6}
+                  />
+                </g>
+              );
+            })}
+          </g>
+        )}
+
+        {/* All-Member Full-Growth Curve (TOP-MOST: markers ONLY on genuinely changed/improved Pareto points!) */}
+        {showCeiling && changedCeilingCount > 0 && (
+          <g>
+            {ceilingPath && (
+              <>
+                <path
+                  d={ceilingPath}
+                  fill="none"
+                  stroke="#0b0e14"
+                  strokeWidth={4.2}
+                  strokeOpacity={0.65}
+                  strokeLinejoin="round"
+                  pointerEvents="none"
+                />
+                <path
+                  d={ceilingPath}
+                  fill="none"
+                  stroke="#f8fafc"
+                  strokeWidth={2}
+                  strokeDasharray="5 3.5"
+                  strokeOpacity={0.95}
+                  strokeLinejoin="round"
+                  pointerEvents="none"
+                />
+              </>
+            )}
+            {ceilingPointsPx.map((pt, idx) => {
+              if (!pt.isChanged) return null;
+              const isCeilHovered =
+                hoveredSpecial?.kind === 'ceiling' && hoveredSpecial.idx === idx;
+              const sz = isCeilHovered ? 9.5 : 7.5;
+              const half = sz / 2;
+              return (
+                <g
+                  key={`ceil-${idx}`}
+                  style={{ cursor: 'pointer' }}
+                  onMouseEnter={() => {
+                    onHover(null);
+                    setHoveredSpecial({ kind: 'ceiling', idx });
+                  }}
+                >
+                  <circle cx={pt.x} cy={pt.y} r={12} fill="transparent" />
+                  {isCeilHovered && (
+                    <rect
+                      x={pt.x - half - 3}
+                      y={pt.y - half - 3}
+                      width={sz + 6}
+                      height={sz + 6}
+                      rx={2}
+                      fill="rgba(248, 250, 252, 0.16)"
+                      stroke="#f8fafc"
+                      strokeWidth={1.2}
+                    />
+                  )}
+                  <rect
+                    x={pt.x - half}
+                    y={pt.y - half}
+                    width={sz}
+                    height={sz}
+                    rx={1.5}
+                    fill="rgba(11, 14, 20, 0.45)"
+                    stroke="#f8fafc"
+                    strokeWidth={isCeilHovered ? 2.2 : 1.9}
+                  />
+                </g>
+              );
+            })}
+          </g>
+        )}
+
+        {/* Hover crosshairs */}
+        {crosshairPx && (
+          <g pointerEvents="none">
+            <line
+              x1={crosshairPx.x}
+              y1={padT}
+              x2={crosshairPx.x}
+              y2={padT + plotH}
+              stroke="rgba(248, 250, 252, 0.32)"
+              strokeDasharray="3 3"
+              strokeWidth={1}
+            />
+            <line
+              x1={padL}
+              y1={crosshairPx.y}
+              x2={padL + plotW}
+              y2={crosshairPx.y}
+              stroke="rgba(248, 250, 252, 0.32)"
+              strokeDasharray="3 3"
+              strokeWidth={1}
+            />
+          </g>
+        )}
       </svg>
 
-      {/* Fixed Inspector Bar (zero clipping, shows exact hovered or top Pareto deck) */}
-      {activeEntry && (
+      {/* Fixed Inspector Bar (supports Before->After for hovered overlay/ceiling dots too!) */}
+      {activeOverlayHover && overlayPreview ? (() => {
+        const pt = activeOverlayHover.p;
+        const hasOrigin =
+          typeof pt.originScore === 'number' && typeof pt.originSectionMetric === 'number';
+        const scoreDelta = hasOrigin ? pt.score - pt.originScore! : 0;
+        const scorePct =
+          hasOrigin && pt.originScore! > 0 ? (scoreDelta / pt.originScore!) * 100 : 0;
+        const secDelta = hasOrigin ? pt.sectionMetric - pt.originSectionMetric! : 0;
+        const secPct =
+          hasOrigin && pt.originSectionMetric! > 0
+            ? (secDelta / pt.originSectionMetric!) * 100
+            : 0;
+        const repKey =
+          pt.replacedKey ??
+          (pt.originDeckId ? overlayPreview.replacedByDeckId?.[pt.originDeckId] : null);
+        const repName = repKey && overlayPreview.resolveCardName ? overlayPreview.resolveCardName(repKey) : '';
+
+        return (
+          <div className="pareto-inspector pareto-inspector--overlay tabular">
+            <div className="pareto-inspector__main">
+              <span className="pareto-swatch-diamond" style={{ background: '#fb7185' }} />
+              <strong style={{ color: '#fda4af' }}>
+                {hasOrigin ? `[개선] ${pt.originLabel || pt.label || '파레토 덱'}` : '[신규 파레토]'}
+              </strong>
+              {hasOrigin ? (
+                <>
+                  <span style={{ color: 'var(--text-dim)' }}>
+                    총점 {fmtInt(pt.originScore!)} →{' '}
+                    <strong style={{ color: '#f8fafc' }}>{fmtInt(pt.score)}</strong>{' '}
+                    <span className={scoreDelta >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}>
+                      ({fmtSignedInt(scoreDelta)}
+                      {Math.abs(scorePct) >= 0.05
+                        ? ` / ${scorePct > 0 ? '+' : ''}${scorePct.toFixed(1)}%`
+                        : ''}
+                      )
+                    </span>
+                  </span>
+                  <span style={{ color: 'var(--text-dim)' }}>
+                    {missionLabel} {fmtMetric(mission, pt.originSectionMetric!)} →{' '}
+                    <strong style={{ color: missionColor }}>
+                      {fmtMetric(mission, pt.sectionMetric)}
+                    </strong>{' '}
+                    <span className={secDelta >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}>
+                      ({fmtSignedMetric(mission, secDelta)}
+                      {Math.abs(secPct) >= 0.1
+                        ? ` / ${secPct > 0 ? '+' : ''}${secPct.toFixed(1)}%`
+                        : ''}
+                      )
+                    </span>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span style={{ color: 'var(--text-dim)' }}>
+                    총점 <strong style={{ color: '#f8fafc' }}>{fmtInt(pt.score)}</strong>{' '}
+                    <span className={pt.scoreLossPercent <= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}>
+                      (
+                      {pt.scoreLossPercent <= 0
+                        ? `+${Math.abs(pt.scoreLossPercent).toFixed(1)}%`
+                        : `-${pt.scoreLossPercent.toFixed(1)}%`}
+                      )
+                    </span>
+                  </span>
+                  <span style={{ color: 'var(--text-dim)' }}>
+                    {missionLabel}{' '}
+                    <strong style={{ color: missionColor }}>
+                      {fmtMetric(mission, pt.sectionMetric)}
+                    </strong>
+                  </span>
+                </>
+              )}
+              {repName && (
+                <span className="rule-chip">
+                  {repName} → {overlayPreview.title}
+                </span>
+              )}
+            </div>
+          </div>
+        );
+      })() : activeCeilingHover ? (() => {
+        const pt = activeCeilingHover.p;
+        const hasOrigin =
+          typeof pt.originScore === 'number' && typeof pt.originSectionMetric === 'number';
+        const scoreDelta = hasOrigin ? pt.score - pt.originScore! : 0;
+        const scorePct =
+          hasOrigin && pt.originScore! > 0 ? (scoreDelta / pt.originScore!) * 100 : 0;
+        const secDelta = hasOrigin ? pt.sectionMetric - pt.originSectionMetric! : 0;
+        const secPct =
+          hasOrigin && pt.originSectionMetric! > 0
+            ? (secDelta / pt.originSectionMetric!) * 100
+            : 0;
+        return (
+          <div className="pareto-inspector pareto-inspector--ceiling tabular">
+            <div className="pareto-inspector__main">
+              <span className="pareto-swatch-square" style={{ borderColor: '#f8fafc' }} />
+              <strong style={{ color: '#f8fafc' }}>
+                [전원 풀육성] {hasOrigin ? `${pt.originLabel || pt.label} 개선` : pt.label || '신규 파레토'}
+              </strong>
+              {hasOrigin ? (
+                <>
+                  <span style={{ color: 'var(--text-dim)' }}>
+                    총점 {fmtInt(pt.originScore!)} →{' '}
+                    <strong style={{ color: '#f8fafc' }}>{fmtInt(pt.score)}</strong>{' '}
+                    <span className={scoreDelta >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}>
+                      ({fmtSignedInt(scoreDelta)}
+                      {Math.abs(scorePct) >= 0.05
+                        ? ` / ${scorePct > 0 ? '+' : ''}${scorePct.toFixed(1)}%`
+                        : ''}
+                      )
+                    </span>
+                  </span>
+                  <span style={{ color: 'var(--text-dim)' }}>
+                    {missionLabel} {fmtMetric(mission, pt.originSectionMetric!)} →{' '}
+                    <strong style={{ color: missionColor }}>
+                      {fmtMetric(mission, pt.sectionMetric)}
+                    </strong>{' '}
+                    <span className={secDelta >= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}>
+                      ({fmtSignedMetric(mission, secDelta)}
+                      {Math.abs(secPct) >= 0.1
+                        ? ` / ${secPct > 0 ? '+' : ''}${secPct.toFixed(1)}%`
+                        : ''}
+                      )
+                    </span>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span style={{ color: 'var(--text-dim)' }}>
+                    총점 <strong style={{ color: '#f8fafc' }}>{fmtInt(pt.score)}</strong>{' '}
+                    <span className={pt.scoreLossPercent <= 0 ? 'rule-card__delta--pos' : 'rule-card__delta--neg'}>
+                      (현재 기준 대비{' '}
+                      {pt.scoreLossPercent <= 0
+                        ? `+${Math.abs(pt.scoreLossPercent).toFixed(1)}%`
+                        : `-${pt.scoreLossPercent.toFixed(1)}%`}
+                      )
+                    </span>
+                  </span>
+                  <span style={{ color: 'var(--text-dim)' }}>
+                    {missionLabel}{' '}
+                    <strong style={{ color: missionColor }}>
+                      {fmtMetric(mission, pt.sectionMetric)}
+                    </strong>
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })() : activeEntry && (
         <div className="pareto-inspector tabular">
           <div className="pareto-inspector__main">
             <span
