@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { arenaEnginePool } from '../engine/enginePool';
 import { haneokaAssetUrl, pickLocalized } from '../haneoka/api';
-import { deckCanonicalId } from '../haneoka/gekisoSweep';
+import { deckCanonicalId, resolveRuleRankCutoffs } from '../haneoka/gekisoSweep';
 import {
   buildProgressionLookup,
   getMemberGrowthStatus,
@@ -668,6 +668,7 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
 
   const stage3Running = result.growthStatus === 'running';
   const stage3Done = result.growthStatus === 'done' && Boolean(growthAnalysis);
+  const rankCutoffs = useMemo(() => resolveRuleRankCutoffs(result), [result]);
   const showCompareWorkspace = sweepEntries.length > 0 && (stage3Done || stage3Running);
 
   return (
@@ -730,6 +731,7 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
                 showCeiling={showCeiling}
                 onShowCeilingChange={onShowCeilingChange}
                 ceilingPoints={growthAnalysis?.virtualCeiling}
+                rankCutoffs={rankCutoffs}
                 overlayPreview={overlayPreview}
                 onClearOverlay={() => {
                   setUserClearedSelection(true);

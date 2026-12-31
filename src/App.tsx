@@ -843,10 +843,7 @@ export default function App() {
       setBatchRunning(true);
       const startedAt = performance.now();
       const settingsSource = overrideSettingsMap ?? ruleSettings;
-      const expectedStage2Total = targetIds.filter((rid) => {
-        const cfg = settingsSource[rid];
-        return cfg.mode === 'score' && cfg.autoSweep;
-      }).length;
+      const expectedStage2Total = targetIds.filter((rid) => settingsSource[rid].autoSweep).length;
       const expectedStage3Total = hasUserBox
         ? targetIds.filter((rid) => settingsSource[rid].scope !== 'theoretical').length
         : 0;
@@ -904,6 +901,7 @@ export default function App() {
               sweepStageText: undefined,
               sweepEntries: undefined,
               sweepElapsedMs: undefined,
+              rankCutoffs: undefined,
               growthStatus: 'idle',
               growthStageText: undefined,
               growthAnalysis: undefined,
@@ -958,7 +956,7 @@ export default function App() {
             const [bStr, mKey] = rid.split(':') as [string, MissionKey];
             const bandId = Number(bStr) as BandId;
             const cfg = settingsSource[rid];
-            const plannedStage2 = cfg.mode === 'score' && cfg.autoSweep;
+            const plannedStage2 = cfg.autoSweep;
             const plannedStage3 = hasUserBox && cfg.scope !== 'theoretical';
             const prevSel = prevSelections.get(rid) ?? null;
             const prevSnap = prevSnapshots.get(rid) ?? null;
@@ -1185,6 +1183,7 @@ export default function App() {
                             baseSectionMetric: partial.baseSectionMetric,
                             baseSectionMetrics: partial.baseSectionMetrics,
                             sweepEntries: partial.sweepEntries,
+                            rankCutoffs: partial.rankCutoffs ?? cur.rankCutoffs,
                           },
                         };
                       });
@@ -1237,6 +1236,7 @@ export default function App() {
                       sweepStatus: 'done' as const,
                       sweepStageText: undefined,
                       sweepEntries: sweepOut.sweepEntries,
+                      rankCutoffs: sweepOut.rankCutoffs,
                       sweepElapsedMs: sweepOut.sweepElapsedMs,
                       selectedDeck: nextSelectedDeck,
                       selectionResolution: nextSelectionResolution,
@@ -2108,19 +2108,6 @@ export default function App() {
 
                       // Build compact active-settings chips
                       const chips: { text: string; accent?: boolean }[] = [];
-                      if (cfg.mode === 'sections') {
-                        chips.push({
-                          text: `구간우선${cfg.prioritySection ? ` #${cfg.prioritySection}` : ''} (-${cfg.maxBaseLossPercent}%)`,
-                          accent: true,
-                        });
-                      } else if (cfg.mode === 'battle') {
-                        chips.push({
-                          text: `대전시뮬(${cfg.battleSource === 'tiers' ? '3단계' : '커스텀'})`,
-                          accent: true,
-                        });
-                      } else if (cfg.ranks.some((r) => r !== 1)) {
-                        chips.push({ text: `순위 ${cfg.ranks.join('/')}` });
-                      }
                       if (justSummary && justSummary.percent > 0) {
                         chips.push({
                           text:
@@ -2311,12 +2298,6 @@ export default function App() {
                                             (+{displayGainPct.toFixed(1)}%)
                                           </span>
                                         )}
-                                    </span>
-                                  )}
-                                  {!activeSel && res?.battleRows?.[0] && (
-                                    <span>
-                                      1위 {res.battleRows[0].first.toFixed(2)}/3 · 격차{' '}
-                                      {res.battleRows[0].gap > 0 ? `-${fmtNum(res.battleRows[0].gap)}` : '0'}
                                     </span>
                                   )}
                                   {res && res.elapsedMs > 0 && (

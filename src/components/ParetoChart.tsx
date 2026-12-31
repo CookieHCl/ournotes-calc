@@ -1,6 +1,7 @@
 import React, { useId, useMemo, useState } from 'react';
 import { Check, Pin, RotateCcw, Sparkles, X } from 'lucide-react';
-import type { MissionKey, ParetoFrontierPoint, SweepDeckEntry } from '../types';
+import { RANK_TIER_META } from '../haneoka/gekisoSweep';
+import type { GekisoRankCutoffs, MissionKey, ParetoFrontierPoint, SweepDeckEntry } from '../types';
 
 export interface ParetoOverlayPreview {
   memberKey: string;
@@ -27,6 +28,7 @@ interface ParetoChartProps {
   showCeiling?: boolean;
   onShowCeilingChange?: (show: boolean) => void;
   ceilingPoints?: ParetoFrontierPoint[];
+  rankCutoffs?: GekisoRankCutoffs | null;
   overlayPreview?: ParetoOverlayPreview | null;
   onClearOverlay?: () => void;
   onHover: (id: string | null) => void;
@@ -88,6 +90,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
   showCeiling: controlledShowCeiling,
   onShowCeilingChange,
   ceilingPoints,
+  rankCutoffs,
   overlayPreview,
   onClearOverlay,
   onHover,
@@ -102,7 +105,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
     setInternalXMode(m);
     onXModeChange?.(m);
   };
-  const [showDominated, setShowDominated] = useState(true);
+  const [showDominated, setShowDominated] = useState(false);
   const [internalShowCeiling, setInternalShowCeiling] = useState(false);
   const showCeiling = controlledShowCeiling ?? internalShowCeiling;
   const setShowCeiling = (v: boolean) => {
@@ -130,10 +133,10 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
 
   // SVG layout dimensions
   const W = 720;
-  const H = 250;
+  const H = 258;
   const padL = 64;
   const padR = 26;
-  const padT = 22;
+  const padT = 28;
   const padB = 38;
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
@@ -143,6 +146,8 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
     yToPx,
     xTicks,
     yTicks,
+    cutoffLinesPx,
+    unreachableShadePx,
     frontierPath,
     areaPath,
     ceilingPath,
@@ -326,6 +331,69 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       return { val, py: mapY(val) };
     });
 
+    // Absolute rank-reversal cutoff lines relative to Base #1 deck (drawn only when within plot X bounds)
+    const rawCutoffs = rankCutoffs
+      ? [
+          {
+            key: '3to2' as const,
+            label: '3→2',
+            loss: rankCutoffs.loss3to2,
+            score: rankCutoffs.score3to2,
+            color: RANK_TIER_META['3to2'].color,
+          },
+          {
+            key: '2to1' as const,
+            label: '2→1',
+            loss: rankCutoffs.loss2to1,
+            score: rankCutoffs.score2to1,
+            color: RANK_TIER_META['2to1'].color,
+          },
+          {
+            key: '3to1' as const,
+            label: '3→1',
+            loss: rankCutoffs.loss3to1,
+            score: rankCutoffs.score3to1,
+            color: RANK_TIER_META['3to1'].color,
+          },
+          {
+            key: '4to1' as const,
+            label: '4→1',
+            loss: rankCutoffs.loss4to1,
+            score: rankCutoffs.score4to1,
+            color: RANK_TIER_META['4to1'].color,
+          },
+        ]
+      : [];
+
+    const visibleCutoffs = rawCutoffs
+      .map((c) => {
+        const val = xMode === 'loss' ? c.loss : c.score;
+        return { ...c, val, px: mapX(val) };
+      })
+      .filter((c) => c.val >= minX + 1e-6 && c.val <= maxX - 1e-6)
+      .sort((a, b) => a.px - b.px);
+
+    let lastCutLabelX = -Infinity;
+    const cutoffLines = visibleCutoffs.map((c) => {
+      const stagger = c.px - lastCutLabelX < 34;
+      lastCutLabelX = c.px;
+      return { ...c, labelY: stagger ? padT - 15 : padT - 6 };
+    });
+
+    let unreachableShade: { x: number; width: number } | null = null;
+    if (rankCutoffs) {
+      const cut4Val = xMode === 'loss' ? rankCutoffs.loss4to1 : rankCutoffs.score4to1;
+      if (xMode === 'loss' && cut4Val < maxX) {
+        const sx = Math.max(padL, mapX(cut4Val));
+        const sw = padL + plotW - sx;
+        if (sw > 1) unreachableShade = { x: sx, width: sw };
+      } else if (xMode === 'score' && cut4Val > minX) {
+        const ex = Math.min(padL + plotW, mapX(cut4Val));
+        const sw = ex - padL;
+        if (sw > 1) unreachableShade = { x: padL, width: sw };
+      }
+    }
+
     const sortedFrontier = [...paretoEntries].sort((a, b) =>
       xMode === 'loss' ? a.scoreLossPercent - b.scoreLossPercent : a.score - b.score
     );
@@ -417,6 +485,8 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       yToPx: mapY,
       xTicks: xTickArr,
       yTicks: yTickArr,
+      cutoffLinesPx: cutoffLines,
+      unreachableShadePx: unreachableShade,
       frontierPath: lineD,
       areaPath: areaD,
       ceilingPath: ceilD,
@@ -427,7 +497,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
       baseY: bY,
       labelOffsets: offsets,
     };
-  }, [visibleEntries, paretoEntries, mission, xMode, plotW, plotH, showCeiling, ceilingPoints, overlayPreview]);
+  }, [visibleEntries, paretoEntries, mission, xMode, plotW, plotH, showCeiling, ceilingPoints, rankCutoffs, overlayPreview]);
 
   const activeEntry = useMemo(() => {
     if (hoveredId) {
@@ -509,7 +579,7 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                 style={{ margin: 0 }}
               />
               <span className="pareto-dot" style={{ background: 'rgba(148, 163, 184, 0.5)' }} />
-              지배 후보 ({dominatedEntries.length})
+              제외 후보 ({dominatedEntries.length})
             </label>
           )}
           {hasCeiling && (
@@ -564,6 +634,57 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
           </button>
         </div>
       </div>
+
+      {rankCutoffs && (
+        <div className="pareto-cutoff-strip tabular">
+          <span className="pareto-cutoff-strip__label">기준 1위 절대선</span>
+          <span
+            className="pareto-cutoff-chip"
+            style={{
+              color: RANK_TIER_META['3to2'].color,
+              borderColor: RANK_TIER_META['3to2'].border,
+              background: RANK_TIER_META['3to2'].bg,
+            }}
+            title={RANK_TIER_META['3to2'].tooltip}
+          >
+            3→2 <strong>-{rankCutoffs.loss3to2.toFixed(1)}%</strong>
+          </span>
+          <span
+            className="pareto-cutoff-chip"
+            style={{
+              color: RANK_TIER_META['2to1'].color,
+              borderColor: RANK_TIER_META['2to1'].border,
+              background: RANK_TIER_META['2to1'].bg,
+            }}
+            title={RANK_TIER_META['2to1'].tooltip}
+          >
+            2→1 <strong>-{rankCutoffs.loss2to1.toFixed(1)}%</strong>
+          </span>
+          <span
+            className="pareto-cutoff-chip"
+            style={{
+              color: RANK_TIER_META['3to1'].color,
+              borderColor: RANK_TIER_META['3to1'].border,
+              background: RANK_TIER_META['3to1'].bg,
+            }}
+            title={RANK_TIER_META['3to1'].tooltip}
+          >
+            3→1 <strong>-{rankCutoffs.loss3to1.toFixed(1)}%</strong>
+          </span>
+          <span
+            className="pareto-cutoff-chip"
+            style={{
+              color: RANK_TIER_META['4to1'].color,
+              borderColor: RANK_TIER_META['4to1'].border,
+              background: RANK_TIER_META['4to1'].bg,
+            }}
+            title={RANK_TIER_META['4to1'].tooltip}
+          >
+            4→1 <strong>-{rankCutoffs.loss4to1.toFixed(1)}%</strong>
+          </span>
+          <span className="pareto-cutoff-strip__note">초과 시 역전 불가 · 파레토 제외</span>
+        </div>
+      )}
 
       {overlayPreview && (
         <div className="pareto-overlay-banner">
@@ -700,6 +821,45 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
             strokeWidth={1}
           />
         )}
+
+        {/* Unreachable zone shading (past 4->1 cutoff, visible when excluded points are shown) */}
+        {unreachableShadePx && (
+          <rect
+            x={unreachableShadePx.x}
+            y={padT}
+            width={unreachableShadePx.width}
+            height={plotH}
+            fill="rgba(244, 63, 94, 0.06)"
+            pointerEvents="none"
+          />
+        )}
+
+        {/* Absolute rank-reversal vertical cutoff lines (Base #1 reference) */}
+        {cutoffLinesPx.map((c) => (
+          <g key={`cut-${c.key}`} pointerEvents="none">
+            <line
+              x1={c.px}
+              y1={padT}
+              x2={c.px}
+              y2={padT + plotH}
+              stroke={c.color}
+              strokeOpacity={0.55}
+              strokeDasharray="3.5 3"
+              strokeWidth={1.2}
+            />
+            <text
+              x={c.px}
+              y={c.labelY}
+              textAnchor="middle"
+              fill={c.color}
+              fontSize="9.5"
+              fontWeight={700}
+              className="tabular"
+            >
+              {c.label}
+            </text>
+          </g>
+        ))}
 
         {/* Pareto frontier area + curve */}
         {areaPath && <path d={areaPath} fill={`url(#${gradId})`} />}
@@ -1169,8 +1329,24 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
                 ? '기준 1위'
                 : activeEntry.pareto
                 ? `#${paretoIndexMap.get(activeEntry.id)} ${activeEntry.label}`
+                : activeEntry.nonParetoReason === 'unreachable'
+                ? `[역전 불가] ${activeEntry.label}`
                 : `[지배됨] ${activeEntry.label}`}
             </strong>
+            {activeEntry.kind !== 'base' &&
+              activeEntry.rankTier &&
+              activeEntry.rankTier !== 'base' && (
+                <span
+                  className="badge badge--rank-tier tabular"
+                  style={{
+                    color: RANK_TIER_META[activeEntry.rankTier].color,
+                    background: RANK_TIER_META[activeEntry.rankTier].bg,
+                    borderColor: RANK_TIER_META[activeEntry.rankTier].border,
+                  }}
+                >
+                  {RANK_TIER_META[activeEntry.rankTier].label}
+                </span>
+              )}
             <span style={{ color: 'var(--text-dim)' }}>
               총점 <strong style={{ color: '#f1f5f9' }}>{fmtInt(activeEntry.score)}</strong>
               {activeEntry.kind !== 'base' && (
@@ -1242,7 +1418,9 @@ export const ParetoChart: React.FC<ParetoChartProps> = ({
               )
             ) : (
               <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                지배 후보 (파레토 덱만 채택 가능)
+                {activeEntry.nonParetoReason === 'unreachable'
+                  ? '4→1 역전 불가 (파레토 제외)'
+                  : '지배 후보 (파레토 덱만 채택 가능)'}
               </span>
             )}
           </div>

@@ -156,7 +156,9 @@ export function normalizeRuleSettings(
   return {
     ...base,
     ...raw,
-    // Always fixed to Haneoka defaults (All Perfect + Auto sampling + No timeout)
+    // Passively locked to Haneoka Score-Max [1,1,1] + All Perfect + Auto sampling + No timeout
+    mode: 'score',
+    ranks: [1, 1, 1],
     playMode: 'ap',
     greatPercent: 0,
     missEvery: 0,
@@ -164,11 +166,7 @@ export function normalizeRuleSettings(
     samplingMode: 'auto',
     seeds: 0,
     timeLimitMs: null,
-    ranks: Array.isArray(raw.ranks) && raw.ranks.length === 3 ? ([...raw.ranks] as [number, number, number]) : base.ranks,
-    battleRanks:
-      Array.isArray(raw.battleRanks) && raw.battleRanks.length === 3
-        ? ([...raw.battleRanks] as [number, number, number])
-        : base.battleRanks,
+    battleRanks: [1, 1, 1],
     minMissionMembers: normalizedMinMission,
     minLuckGaugeMembers,
     minLuckPtMembers,
@@ -240,6 +238,7 @@ export function computeRuleInputHash(params: {
   customOpponentSig: unknown;
 }): string {
   return stableHash({
+    v: 2,
     s: params.server,
     r: params.releaseId,
     e: params.engineVersion,

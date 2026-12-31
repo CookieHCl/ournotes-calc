@@ -12,8 +12,11 @@ import {
   analyzeDeckGekiso,
   buildHybridSweepTasks,
   buildStage1LuckBranches,
+  computeBaseRankCutoffs,
+  computeRankScores,
   deckCanonicalId,
   finalizeParetoSweepEntries,
+  getSingleMissionRankBonusRates,
   type PreviousDeckCurrentEval,
   type RawSweepCandidate,
   type SweepBranchSpec,
@@ -32,6 +35,7 @@ import type {
   BattleRow,
   DeckPrecomputedGrowth,
   EngineHit,
+  GekisoRankCutoffs,
   GrowthImpactMetrics,
   HaneokaCatalog,
   MissionCode,
@@ -118,6 +122,7 @@ export interface SolveSweepOutput {
   baseSectionMetric: number;
   baseSectionMetrics: [number, number, number];
   sweepEntries: SweepDeckEntry[];
+  rankCutoffs?: GekisoRankCutoffs;
   sweepElapsedMs: number;
   previousDeckEval?: PreviousDeckCurrentEval | null;
 }
@@ -1054,9 +1059,13 @@ export class ArenaEnginePool {
     snaps: (string | null)[],
     knownAllSongsScore: number | undefined,
     signal?: AbortSignal,
-    priority = 5
+    priority = 5,
+    needExactRankBreakdown = false
   ): Promise<{
     score: number;
+    baseScoreMean: number;
+    gekisoRawSum: number;
+    rankScores: [number, number, number, number];
     power: number;
     slotPowers?: number[];
     sectionMetric: number;
@@ -1068,18 +1077,14 @@ export class ArenaEnginePool {
     const unknownPolicy = settings.scope === 'theoretical' ? 'max' : settings.unknownPolicy;
     const missionCode = missionKeyToCode(mission);
     const missions: [MissionCode, MissionCode, MissionCode] = [missionCode, missionCode, missionCode];
+    const bonusRates = getSingleMissionRankBonusRates(catalog);
 
     const usedMemberSet = new Set(members);
     const usedSnapSet = new Set(snaps.filter((s): s is string => s !== null));
     const reqMembers = effectiveBox.members.filter((m) => usedMemberSet.has(m.key));
     const reqSnaps = effectiveBox.snaps.filter((s) => usedSnapSet.has(s.key));
     const team = { leader: members[0], members, snaps };
-    const ranks =
-      settings.mode === 'battle'
-        ? settings.battleRanks
-        : settings.mode === 'sections'
-        ? ([1, 1, 1] as [number, number, number])
-        : settings.ranks;
+    const ranks: [number, number, number] = [1, 1, 1];
 
     const arenaBase: Record<string, unknown> = {
       bandId,
@@ -1126,8 +1131,8 @@ export class ArenaEnginePool {
           song: SongRef;
           power: number;
           slotPowers?: number[];
-          score: { mean: number };
-          sectionSummary?: { metrics?: number[] };
+          score: { mean: number; rangeScores?: number[] };
+          sectionSummary?: { metrics?: number[]; rangeScores?: number[]; baseMean?: number };
         }[]) || [];
       } finally {
         this.releaseSlot(slot, bandId);
@@ -1150,8 +1155,16 @@ export class ArenaEnginePool {
       return den > 0 ? num / den : 0;
     };
 
+    const extractRangeSum = (e: {
+      score?: { rangeScores?: number[] };
+      sectionSummary?: { rangeScores?: number[] };
+    }) => {
+      const rs = e.score?.rangeScores ?? e.sectionSummary?.rangeScores;
+      return rs ? (rs[0] ?? 0) + (rs[1] ?? 0) + (rs[2] ?? 0) : 0;
+    };
+
     if (mission !== 'luck') {
-      // JUST / COMBO: single exact ALL-song evaluateAll returns BOTH exact score AND exact section metrics!
+      // JUST / COMBO: single exact ALL-song evaluateAll returns exact score, section metrics, AND rangeScores!
       const evals = await callEval(loadedCharts, 0, true);
       const score =
         knownAllSongsScore !== undefined
@@ -1160,6 +1173,8 @@ export class ArenaEnginePool {
               evals.map((e) => e.score?.mean ?? 0),
               allWeights
             );
+      const gekisoRawSum = wAvg(evals.map(extractRangeSum), allWeights);
+      const { baseScoreMean, rankScores } = computeRankScores(score, gekisoRawSum, bonusRates);
       const m0 = wAvg(
         evals.map((e) => e.sectionSummary?.metrics?.[0] ?? 0),
         allWeights
@@ -1174,6 +1189,9 @@ export class ArenaEnginePool {
       );
       return {
         score,
+        baseScoreMean,
+        gekisoRawSum,
+        rankScores,
         power: evals[0]?.power ?? 0,
         slotPowers: evals[0]?.slotPowers,
         sectionMetric: (m0 + m1 + m2) / 3,
@@ -1182,10 +1200,11 @@ export class ArenaEnginePool {
     }
 
     // LUCK:
-    // 1) Exact ALL-song DP mean score (reused directly if already computed, else fast seeds=0 call)
+    // 1) Exact ALL-song DP mean score (+ rangeScores when sectionBreakdown=true for exact rank cutoffs!)
     // 2) Deterministic paired-RNG (seeds=32) sectionBreakdown on representative charts for real LUCK pt!
+    const needAllCall = knownAllSongsScore === undefined || needExactRankBreakdown;
     const [allScoreEvals, luckMetricEvals] = await Promise.all([
-      knownAllSongsScore !== undefined ? Promise.resolve(null) : callEval(loadedCharts, 0, false),
+      needAllCall ? callEval(loadedCharts, 0, needExactRankBreakdown) : Promise.resolve(null),
       callEval(repCharts, 32, true),
     ]);
 
@@ -1196,6 +1215,19 @@ export class ArenaEnginePool {
             (allScoreEvals || []).map((e) => e.score?.mean ?? 0),
             allWeights
           );
+
+    let gekisoRawSum = 0;
+    if (allScoreEvals && allScoreEvals.some((e) => Boolean(e.score?.rangeScores ?? e.sectionSummary?.rangeScores))) {
+      gekisoRawSum = wAvg(allScoreEvals.map(extractRangeSum), allWeights);
+    } else if (luckMetricEvals.length > 0) {
+      const repScoreMean = wAvg(
+        luckMetricEvals.map((e) => e.score?.mean ?? 0),
+        repWeights
+      );
+      const repRangeSum = wAvg(luckMetricEvals.map(extractRangeSum), repWeights);
+      gekisoRawSum = repScoreMean > 0 ? score * (repRangeSum / repScoreMean) : 0;
+    }
+    const { baseScoreMean, rankScores } = computeRankScores(score, gekisoRawSum, bonusRates);
 
     const m0 = wAvg(
       luckMetricEvals.map((e) => e.sectionSummary?.metrics?.[0] ?? 0),
@@ -1211,6 +1243,9 @@ export class ArenaEnginePool {
     );
     return {
       score,
+      baseScoreMean,
+      gekisoRawSum,
+      rankScores,
       power: luckMetricEvals[0]?.power ?? allScoreEvals?.[0]?.power ?? 0,
       slotPowers: luckMetricEvals[0]?.slotPowers ?? allScoreEvals?.[0]?.slotPowers,
       sectionMetric: (m0 + m1 + m2) / 3,
@@ -1237,6 +1272,7 @@ export class ArenaEnginePool {
         baseSectionMetric: number;
         baseSectionMetrics: [number, number, number];
         sweepEntries: SweepDeckEntry[];
+        rankCutoffs?: GekisoRankCutoffs;
       }) => void;
       previousSelectedDeck?: {
         id: string;
@@ -1331,6 +1367,9 @@ export class ArenaEnginePool {
 
     interface EvalSummary {
       score: number;
+      baseScoreMean: number;
+      gekisoRawSum: number;
+      rankScores: [number, number, number, number];
       power: number;
       slotPowers?: number[];
       sectionMetric: number;
@@ -1354,7 +1393,9 @@ export class ArenaEnginePool {
         deck.members,
         deck.snaps,
         deck.knownAllSongsScore,
-        signal
+        signal,
+        5,
+        true
       )
         .then((ev) => {
           evalMap.set(id, ev);
@@ -1369,6 +1410,7 @@ export class ArenaEnginePool {
       baseSectionMetric: number;
       baseSectionMetrics: [number, number, number];
       sweepEntries: SweepDeckEntry[];
+      rankCutoffs: GekisoRankCutoffs;
     } | null => {
       const baseEval = evalMap.get(baseId);
       if (!baseEval) return null;
@@ -1390,6 +1432,9 @@ export class ArenaEnginePool {
           power: ev.power || c.power,
           slotPowers: ev.slotPowers ?? c.slotPowers,
           score: ev.score,
+          baseScoreMean: ev.baseScoreMean,
+          gekisoRawSum: ev.gekisoRawSum,
+          rankScores: ev.rankScores,
           sectionMetric: ev.sectionMetric,
           sectionMetrics: ev.sectionMetrics,
           missionCount: gSummary.missionCount,
@@ -1401,6 +1446,7 @@ export class ArenaEnginePool {
         baseSectionMetric: baseEval.sectionMetric,
         baseSectionMetrics: baseEval.sectionMetrics,
         sweepEntries: finalizeParetoSweepEntries(baseId, rawCandidates),
+        rankCutoffs: computeBaseRankCutoffs(baseEval.rankScores),
       };
     };
 
@@ -1926,6 +1972,7 @@ export class ArenaEnginePool {
       baseSectionMetric: finalSnap?.baseSectionMetric ?? 0,
       baseSectionMetrics: finalSnap?.baseSectionMetrics ?? [0, 0, 0],
       sweepEntries: finalSnap?.sweepEntries ?? [],
+      rankCutoffs: finalSnap?.rankCutoffs,
       sweepElapsedMs: Math.round(performance.now() - t0),
       previousDeckEval,
     };
@@ -2155,6 +2202,7 @@ export class ArenaEnginePool {
             members: e.members,
             snaps: e.snaps,
             score: e.score,
+            rankScores: e.rankScores,
             sectionMetric: e.sectionMetric,
           };
         }
@@ -2177,6 +2225,7 @@ export class ArenaEnginePool {
           members: e.members,
           snaps: e.snaps,
           score: ev.score,
+          rankScores: ev.rankScores,
           sectionMetric: ev.sectionMetric,
         };
       })
@@ -2186,6 +2235,7 @@ export class ArenaEnginePool {
 
     const baseDeck = paretoDecks.find((d) => d.kind === 'base') ?? paretoDecks[0];
     const currentBaseScore = baseDeck.score;
+    const currentBaseFloor4 = baseDeck.rankScores?.[3] ?? 0;
     const calcLossPct = (sc: number) =>
       currentBaseScore > 0
         ? Math.round(((currentBaseScore - sc) / currentBaseScore) * 10000) / 100
@@ -2649,7 +2699,8 @@ export class ArenaEnginePool {
             d.snaps,
             d.knownScore,
             signal,
-            priorityBase + 45
+            priorityBase + 45,
+            true
           );
           const gSum = analyzeDeckGekiso(catalog, d.members, virtualBandMap, mission, unknownPolicy);
           return {
@@ -2661,6 +2712,9 @@ export class ArenaEnginePool {
               snaps: d.snaps,
               power: ev.power || d.power,
               score: ev.score,
+              baseScoreMean: ev.baseScoreMean,
+              gekisoRawSum: ev.gekisoRawSum,
+              rankScores: ev.rankScores,
               sectionMetric: ev.sectionMetric,
               sectionMetrics: ev.sectionMetrics,
               missionCount: gSum.missionCount,
@@ -2980,7 +3034,9 @@ export class ArenaEnginePool {
         );
 
         // Find points that strictly break past current Pareto frontier F_0
+        // (and exclude points that cannot beat current Base #1 even jumping 4~5th -> 1st)
         const breaking = evaluated.filter((q) => {
+          if (currentBaseFloor4 > 0 && q.score <= currentBaseFloor4) return false;
           for (const p of paretoDecks) {
             if (p.score >= q.score - SCORE_EPS && p.sectionMetric >= q.sectionMetric - METRIC_EPS) {
               return false; // dominated by (or indistinguishable from) an existing Pareto point

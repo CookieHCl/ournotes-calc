@@ -124,16 +124,6 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
     [catalog, bandId, draft, effectiveBox.snaps]
   );
 
-  const savedBandTeams = useMemo(
-    () =>
-      box.teams.filter(
-        (t) =>
-          t.members.length === 5 &&
-          t.members.every((cid) => catalog.members[String(cid)]?.bandId === bandId)
-      ),
-    [box.teams, catalog.members, bandId]
-  );
-
   const update = (patch: Partial<RuleSettings>) => setDraft((prev) => ({ ...prev, ...patch }));
 
   const toggleInList = (
@@ -185,7 +175,7 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
         </div>
 
         <div className="modal-body">
-          {/* Passive Fixed Song Pool Notice */}
+          {/* Passive Fixed Settings Notice */}
           <div
             style={{
               display: 'flex',
@@ -201,260 +191,57 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
             }}
           >
             <span>
-              <strong>패시브 고정:</strong> {bandName} EXPERT 전곡 ({songCount}곡) · 다곡 공용 덱 · All Perfect · 자동 샘플링 · 타임아웃 없음
+              <strong>패시브 고정:</strong> {bandName} EXPERT 전곡 ({songCount}곡) · 다곡 공용 덱 · 총점 최대화 (전구간 1위 기준) · All Perfect · 자동 샘플링 · 타임아웃 없음
             </span>
-            <span className="badge badge--muted">Haneoka 기본 동일</span>
+            <span className="badge badge--muted">기본 고정</span>
           </div>
 
-          {/* 1. Optimization Target / Battle Simulation */}
+          {/* 1. Stage-2 Hybrid Automatic GEKISO Pareto Sweep Settings */}
           <div className="settings-section">
             <div className="settings-section__title">
-              <span>1. 최적화 목표</span>
+              <span>1. 격주 확장 탐색 (파레토 비교)</span>
             </div>
 
-            <div className="seg-group">
-              {(
-                [
-                  ['score', '총점 최대화'],
-                  ['sections', '격주 구간 우선'],
-                  ['battle', '대전 시뮬레이션'],
-                ] as const
-              ).map(([val, label]) => (
-                <button
-                  key={val}
-                  type="button"
-                  className={`seg-btn ${draft.mode === val ? 'seg-btn--active' : ''}`}
-                  onClick={() => update({ mode: val })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            {draft.mode === 'score' && (
-              <>
-                <div className="field">
-                  <span className="field-label">구간별 가정 순위 (1~3구간)</span>
-                  <div className="field-grid" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
-                    {[0, 1, 2].map((idx) => (
-                      <div className="field" key={idx}>
-                        <span className="field-label">{idx + 1}구간</span>
-                        <select
-                          className="select"
-                          value={draft.ranks[idx]}
-                          onChange={(e) => {
-                            const next = [...draft.ranks] as [number, number, number];
-                            next[idx] = Number(e.target.value);
-                            update({ ranks: next });
-                          }}
-                        >
-                          {[1, 2, 3, 4, 5].map((r) => (
-                            <option key={r} value={r}>
-                              {r}위
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    ))}
+            <div className="sweep-config-box">
+              <label
+                className="field-label"
+                style={{ justifyContent: 'flex-start', cursor: 'pointer', color: '#e2e8f0' }}
+              >
+                <input
+                  type="checkbox"
+                  checked={draft.autoSweep}
+                  onChange={(e) => update({ autoSweep: e.target.checked })}
+                />
+                2단계 자동 격주 확장 탐색 (하이브리드 B안 · 파레토 비교)
+              </label>
+              {draft.autoSweep && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-dim)', lineHeight: 1.45 }}>
+                    {mission === 'luck'
+                      ? '1단계 최고점 덱 계산 직후 ① B안 (게이지+pt) 스윕(11003 제외) ② 다목적 후보(arenaCandidates) ③ 아래 최대 손실에서 실제 손실 바로 아래로 자동 점프(tighterLossProof)하는 구간최적 탐색을 병합해 파레토 최적 덱을 자동 생성합니다. (4→1 역전 불가 덱은 파레토 제외)'
+                      : `1단계 최고점 덱 계산 직후 ① ${missionMeta.label} 인원 +1명~최대명수 스윕 ② 다목적 후보(arenaCandidates) ③ 아래 최대 손실에서 실제 손실 바로 아래로 자동 점프(tighterLossProof)하는 구간최적 탐색을 병합해 파레토 최적 덱을 자동 생성합니다. (4→1 역전 불가 덱은 파레토 제외)`}
                   </div>
-                </div>
-
-                {/* Stage-2 Hybrid Automatic GEKISO Sweep Settings */}
-                <div className="sweep-config-box">
-                  <label
-                    className="field-label"
-                    style={{ justifyContent: 'flex-start', cursor: 'pointer', color: '#e2e8f0' }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={draft.autoSweep}
-                      onChange={(e) => update({ autoSweep: e.target.checked })}
-                    />
-                    2단계 자동 격주 확장 탐색 (하이브리드 B안 · 파레토 비교)
-                  </label>
-                  {draft.autoSweep && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      <div style={{ fontSize: 11.5, color: 'var(--text-dim)', lineHeight: 1.45 }}>
-                        {mission === 'luck'
-                          ? '1단계 최고점 덱 계산 직후 ① B안 (게이지+pt) 스윕(11003 제외) ② 다목적 후보(arenaCandidates) ③ 아래 최대 손실에서 실제 손실 바로 아래로 자동 점프(tighterLossProof)하는 구간최적 탐색을 병합해 공식 엔진 실측 LUCK pt 파레토 덱을 자동 생성합니다.'
-                          : `1단계 최고점 덱 계산 직후 ① ${missionMeta.label} 인원 +1명~최대명수 스윕 ② 다목적 후보(arenaCandidates) ③ 아래 최대 손실에서 실제 손실 바로 아래로 자동 점프(tighterLossProof)하는 구간최적 탐색을 병합해 공식 엔진 실측 ${missionMeta.label} 파레토 덱을 자동 생성합니다.`}
-                      </div>
-                      <div className="field">
-                        <span className="field-label">
-                          <span>구간최적(sections) 적응형 파레토 최대 손실 상한 (%, 0 또는 비우면 생략)</span>
-                          <span className="tabular" style={{ color: '#7dd3fc' }}>
-                            기본: {defaultMaxLoss}%
-                          </span>
-                        </span>
-                        <input
-                          className="input tabular"
-                          type="number"
-                          min={0}
-                          max={95}
-                          step={1}
-                          placeholder={`비우면 구간최적 생략 (기본 ${defaultMaxLoss}%)`}
-                          value={maxLossText}
-                          onChange={(e) => setMaxLossText(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </>
-            )}
-
-            {draft.mode === 'sections' && (
-              <div className="field-grid">
-                <div className="field">
-                  <span className="field-label">우선 구간</span>
-                  <select
-                    className="select"
-                    value={draft.prioritySection}
-                    onChange={(e) => update({ prioritySection: Number(e.target.value) as 0 | 1 | 2 | 3 })}
-                  >
-                    <option value={0}>3구간 전체 (최약 구간 균형)</option>
-                    <option value={1}>1구간 우선</option>
-                    <option value={2}>2구간 우선</option>
-                    <option value={3}>3구간 우선</option>
-                  </select>
-                </div>
-                <div className="field">
-                  <span className="field-label">최대 기초 점수 손실 상한 (%)</span>
-                  <input
-                    className="input tabular"
-                    type="number"
-                    min={0}
-                    max={100}
-                    step={0.1}
-                    value={draft.maxBaseLossPercent}
-                    onChange={(e) => update({ maxBaseLossPercent: Math.max(0, Number(e.target.value) || 0) })}
-                  />
-                </div>
-              </div>
-            )}
-
-            {draft.mode === 'battle' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div className="field-grid">
-                  <div className="field">
-                    <span className="field-label">상대 시나리오</span>
-                    <div className="seg-group">
-                      <button
-                        type="button"
-                        className={`seg-btn ${draft.battleSource === 'tiers' ? 'seg-btn--active' : ''}`}
-                        onClick={() => update({ battleSource: 'tiers' })}
-                      >
-                        3단계 상대 (초급/중급/풀육성)
-                      </button>
-                      <button
-                        type="button"
-                        className={`seg-btn ${draft.battleSource === 'custom' ? 'seg-btn--active' : ''}`}
-                        onClick={() => update({ battleSource: 'custom' })}
-                      >
-                        커스텀 상대
-                      </button>
-                    </div>
-                  </div>
-                  <div className="field">
-                    <span className="field-label">결과 정렬 기준</span>
-                    <select
-                      className="select"
-                      value={draft.battleSort}
-                      onChange={(e) => update({ battleSort: e.target.value as RuleSettings['battleSort'] })}
-                    >
-                      <option value="mean">평균 점수</option>
-                      <option value="wins">구간 따내기 (1위율)</option>
-                      <option value="safe">안정 (최악 격차 최소화)</option>
-                      <option value="swing">점수 스윙 (상대 견제 포함)</option>
-                    </select>
-                  </div>
-                </div>
-
-                {draft.battleSource === 'custom' && (
                   <div className="field">
                     <span className="field-label">
-                      커스텀 상대 선택 (Haneoka 저장 팀, 최대 4팀 · 현재 {draft.battleCustomOpponentIds.length}/4)
+                      <span>구간최적(sections) 적응형 파레토 최대 손실 상한 (%, 0 또는 비우면 생략)</span>
+                      <span className="tabular" style={{ color: '#7dd3fc' }}>
+                        기본: {defaultMaxLoss}%
+                      </span>
                     </span>
-                    {savedBandTeams.length === 0 ? (
-                      <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                        이 밴드에 저장된 Haneoka 팀이 없습니다. Haneoka에서 팀을 저장한 뒤 동기화해 주세요.
-                      </div>
-                    ) : (
-                      <div className="snap-chip-list">
-                        {savedBandTeams.map((t) => {
-                          const selected = draft.battleCustomOpponentIds.includes(t.id);
-                          return (
-                            <button
-                              key={t.id}
-                              type="button"
-                              className={`snap-step-btn ${selected ? 'snap-step-btn--active' : ''}`}
-                              onClick={() => {
-                                const cur = draft.battleCustomOpponentIds;
-                                const next = selected
-                                  ? cur.filter((id) => id !== t.id)
-                                  : cur.length < 4
-                                  ? [...cur, t.id]
-                                  : cur;
-                                update({ battleCustomOpponentIds: next });
-                              }}
-                            >
-                              {t.name}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <div className="field-grid">
-                  <div className="field">
-                    <label className="field-label" style={{ justifyContent: 'flex-start', cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={draft.battleLimit}
-                        onChange={(e) => update({ battleLimit: e.target.checked })}
-                      />
-                      기초 점수 손실 상한 적용
-                    </label>
-                    {draft.battleLimit && (
-                      <input
-                        className="input tabular"
-                        type="number"
-                        min={0}
-                        max={100}
-                        step={0.1}
-                        value={draft.battleLossPercent}
-                        onChange={(e) => update({ battleLossPercent: Math.max(0, Number(e.target.value) || 0) })}
-                      />
-                    )}
-                  </div>
-                  <div className="field">
-                    <span className="field-label">기준 덱 가정 순위 (1/2/3구간)</span>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      {[0, 1, 2].map((idx) => (
-                        <select
-                          key={idx}
-                          className="select"
-                          value={draft.battleRanks[idx]}
-                          onChange={(e) => {
-                            const next = [...draft.battleRanks] as [number, number, number];
-                            next[idx] = Number(e.target.value);
-                            update({ battleRanks: next });
-                          }}
-                        >
-                          {[1, 2, 3, 4, 5].map((r) => (
-                            <option key={r} value={r}>
-                              {r}위
-                            </option>
-                          ))}
-                        </select>
-                      ))}
-                    </div>
+                    <input
+                      className="input tabular"
+                      type="number"
+                      min={0}
+                      max={95}
+                      step={1}
+                      placeholder={`비우면 구간최적 생략 (기본 ${defaultMaxLoss}%)`}
+                      value={maxLossText}
+                      onChange={(e) => setMaxLossText(e.target.value)}
+                    />
                   </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
 
           {/* 2. JUST Window (with signature Snap-Count UX!) */}

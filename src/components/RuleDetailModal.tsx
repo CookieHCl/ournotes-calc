@@ -1,8 +1,12 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Check, Crown, Info, Layers, Loader2, Pin, RotateCcw, Swords, TrendingUp, X } from 'lucide-react';
+import { Check, Crown, Info, Layers, Loader2, Pin, RotateCcw, TrendingUp, X } from 'lucide-react';
 import { haneokaAssetUrl, pickLocalized } from '../haneoka/api';
 import { computeDeckDiff } from '../haneoka/defaults';
-import { formatSelectionIntent } from '../haneoka/gekisoSweep';
+import {
+  RANK_TIER_META,
+  formatSelectionIntent,
+  resolveRuleRankCutoffs,
+} from '../haneoka/gekisoSweep';
 import { getBaseJustMs } from '../haneoka/justSnaps';
 import { buildProgressionLookup, getMemberGrowthStatus } from '../haneoka/progression';
 import type {
@@ -63,8 +67,6 @@ const REASON_LABELS: Record<ChangeReason, string> = {
 const fmtNum = (n: number | undefined) =>
   typeof n === 'number' && Number.isFinite(n) ? Math.round(n).toLocaleString('ko-KR') : '—';
 
-const fmtPct = (n: number) => `${(n * 100).toFixed(1)}%`;
-
 const fmtSectionMetric = (mission: MissionKey, n: number | undefined) => {
   if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
   if (mission === 'luck') return `${Math.round(n).toLocaleString('ko-KR')}pt`;
@@ -107,7 +109,10 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
   const diff = result.diff;
   const sweepEntries = result.sweepEntries ?? [];
   const paretoEntries = sweepEntries.filter((e) => e.pareto);
-  const dominatedEntries = sweepEntries.filter((e) => !e.pareto);
+  const excludedEntries = sweepEntries.filter((e) => !e.pareto);
+  const unreachableCount = excludedEntries.filter((e) => e.nonParetoReason === 'unreachable').length;
+  const dominatedCount = excludedEntries.length - unreachableCount;
+  const rankCutoffs = useMemo(() => resolveRuleRankCutoffs(result), [result]);
   const baseEntry = paretoEntries.find((e) => e.kind === 'base') ?? paretoEntries[0];
   const activeSel = result.selectedDeck ?? null;
   const activeSweepEntry = activeSel
@@ -196,10 +201,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
 
   const hasParetoTab = Boolean(
     result.status === 'done' &&
-      (result.sweepStatus === 'running' ||
-        paretoEntries.length > 0 ||
-        (settings.mode === 'battle' && result.battleRows && result.battleRows.length > 0) ||
-        result.hits.length > 1)
+      (result.sweepStatus === 'running' || paretoEntries.length > 0 || result.hits.length > 1)
   );
   const effectiveTab: 'pareto' | 'growth' = hasParetoTab ? activeTab : 'growth';
 
@@ -268,6 +270,25 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
             >
               {isBase ? '기준 1위' : `#${idx + 1} ${entry.label}`}
             </span>
+            {!isBase && entry.rankTier && entry.rankTier !== 'base' && (() => {
+              const tierMeta = RANK_TIER_META[entry.rankTier];
+              return (
+                <span
+                  className="badge badge--rank-tier tabular"
+                  style={{
+                    color: tierMeta.color,
+                    background: tierMeta.bg,
+                    borderColor: tierMeta.border,
+                  }}
+                  title={tierMeta.tooltip}
+                >
+                  {tierMeta.label}
+                </span>
+              );
+            })()}
+            {!entry.pareto && entry.nonParetoReason === 'dominated' && entry.rankTier !== 'impossible' && (
+              <span className="badge badge--muted">완전 지배</span>
+            )}
             {isAdopted && (
               <span className="badge badge--adopted">
                 <Pin size={10} /> 메인 사용 중
@@ -709,7 +730,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                   ) : (
                     <>
                       파레토 {paretoEntries.length}덱
-                      {dominatedEntries.length > 0 ? ` · 지배 후보 ${dominatedEntries.length}덱` : ''}
+                      {excludedEntries.length > 0 ? ` · 제외 후보 ${excludedEntries.length}덱` : ''}
                       {result.sweepElapsedMs ? ` · 2단계 ${(result.sweepElapsedMs / 1000).toFixed(1)}s` : ''}
                     </>
                   )}
@@ -718,8 +739,8 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
 
               <div style={{ fontSize: 11.5, color: 'var(--text-dim)', lineHeight: 1.5 }}>
                 {result.mission === 'luck'
-                  ? '기준 덱 대비 LUCK 기여도가 높은 모든 (게이지+pt) 조합(B안 · LIFE보너스 11003 카운트 제외), 다목적 후보(arenaCandidates), 그리고 최대 손실부터 실제 손실 아래로 자동 점프(tighterLossProof)하는 구간최적 결과를 공식 엔진으로 실측해 파레토 최적 덱만 정리했습니다.'
-                  : `기준 덱에서 ${missionMeta.label} 인원 +1명~최대명수 스윕, 다목적 후보(arenaCandidates), 그리고 최대 손실부터 실제 손실 아래로 자동 점프(tighterLossProof)하는 구간최적 결과를 공식 엔진으로 실측해 파레토 최적 덱만 정리했습니다.`}
+                  ? '기준 1위 덱 대비 LUCK 기여도가 높은 (게이지+pt) 조합(B안 · LIFE보너스 11003 카운트 제외), 다목적 후보, 구간최적 결과를 실측해 파레토 최적 덱만 정리했습니다. 기준 1위 대비 4→1 역전이 불가능한 덱은 지배 후보와 동일하게 파레토에서 제외됩니다.'
+                  : `기준 1위 덱에서 ${missionMeta.label} 인원 스윕, 다목적 후보, 구간최적 결과를 실측해 파레토 최적 덱만 정리했습니다. 기준 1위 대비 4→1 역전이 불가능한 덱은 지배 후보와 동일하게 파레토에서 제외됩니다.`}
               </div>
 
               {sweepEntries.length > 0 && (
@@ -738,6 +759,7 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                   showCeiling={showCeiling}
                   onShowCeilingChange={setShowCeiling}
                   ceilingPoints={result.growthAnalysis?.virtualCeiling}
+                  rankCutoffs={rankCutoffs}
                   onHover={setHoveredSweepId}
                   onSelect={handleSelectSweepEntry}
                   onAdopt={onAdoptDeck}
@@ -750,70 +772,20 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
                 </div>
               )}
 
-              {dominatedEntries.length > 0 && (
+              {excludedEntries.length > 0 && (
                 <details ref={dominatedDetailsRef} style={{ marginTop: 4 }}>
                   <summary style={{ fontSize: 12, color: 'var(--text-dim)', cursor: 'pointer' }}>
-                    완전 지배된 후보 {dominatedEntries.length}개 보기 (총점·{missionMeta.label} 점수 모두 상위 덱에 밀림)
+                    {unreachableCount > 0 && dominatedCount > 0
+                      ? `파레토 제외 후보 ${excludedEntries.length}개 보기 (4→1 역전 불가 ${unreachableCount} · 완전 지배 ${dominatedCount})`
+                      : unreachableCount > 0
+                      ? `4→1 역전 불가 후보 ${unreachableCount}개 보기 (기준 1위 4~5위 대비 1위 역전 불가)`
+                      : `완전 지배된 후보 ${dominatedCount}개 보기 (총점·${missionMeta.label} 점수 모두 상위 덱에 밀림)`}
                   </summary>
                   <div className="sweep-list" style={{ marginTop: 10 }}>
-                    {dominatedEntries.map((entry, idx) => renderSweepCard(entry, idx, true))}
+                    {excludedEntries.map((entry, idx) => renderSweepCard(entry, idx, true))}
                   </div>
                 </details>
               )}
-            </div>
-          )}
-
-          {/* Battle Simulation Matchup Table */}
-          {effectiveTab === 'pareto' &&
-            settings.mode === 'battle' &&
-            result.battleRows &&
-            result.battleRows.length > 0 && (
-            <div className="settings-section">
-              <div className="settings-section__title">
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Swords size={15} /> 대전 시뮬레이션 결과 (상위 {result.battleRows.length}팀)
-                </span>
-                <span className="badge badge--info">
-                  정렬: {settings.battleSort === 'mean' ? '평균 점수' : settings.battleSort === 'wins' ? '구간 1위' : settings.battleSort === 'safe' ? '안정(최소 격차)' : '점수 스윙'}
-                </span>
-              </div>
-              <div style={{ overflowX: 'auto' }}>
-                <table className="data-table tabular">
-                  <thead>
-                    <tr>
-                      <th>순위</th>
-                      <th>리더</th>
-                      <th>평균 점수</th>
-                      <th>최대 격차(안정)</th>
-                      <th>평균 1위 구간</th>
-                      <th>3구간 완승률</th>
-                      {result.battleRows[0].scenes.map((sc) => (
-                        <th key={sc.tier}>{sc.tier}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {result.battleRows.map((row, idx) => (
-                      <tr key={row.key} style={idx === 0 ? { background: 'rgba(56, 189, 248, 0.08)' } : undefined}>
-                        <td>#{idx + 1}</td>
-                        <td style={{ fontFamily: 'var(--font-sans)' }}>{cardName(catalog, row.team.leader)}</td>
-                        <td>{fmtNum(row.mean)}</td>
-                        <td>{row.gap > 0 ? `-${fmtNum(row.gap)}` : '0'}</td>
-                        <td>{row.first.toFixed(2)} / 3</td>
-                        <td>{fmtPct(row.sweep)}</td>
-                        {row.scenes.map((sc) => (
-                          <td key={sc.tier}>
-                            <div>{fmtNum(sc.mean)}</div>
-                            <div style={{ fontSize: 10, color: 'var(--text-dim)' }}>
-                              {sc.wins.map((w) => `${Math.round(w * 100)}%`).join('/')}
-                            </div>
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
             </div>
           )}
 

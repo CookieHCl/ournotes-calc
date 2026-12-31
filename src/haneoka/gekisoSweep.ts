@@ -5,8 +5,10 @@ import type {
   DeckSelection,
   DeckSelectionIntent,
   DeckSelectionResolution,
+  GekisoRankCutoffs,
   HaneokaCatalog,
   MissionKey,
+  RankReversalTier,
   RuleSettings,
   SweepDeckEntry,
   SweepLuckDetail,
@@ -895,6 +897,166 @@ export function buildHybridSweepTasks(params: {
   return tasks;
 }
 
+export const DEFAULT_SINGLE_MISSION_RANK_BONUS_RATES: [number, number, number, number] = [
+  2.5, 1.9, 1.6, 1.0,
+];
+
+export const RANK_TIER_META: Record<
+  Exclude<RankReversalTier, 'base'>,
+  {
+    label: string;
+    short: string;
+    tooltip: string;
+    color: string;
+    bg: string;
+    border: string;
+  }
+> = {
+  '3to2': {
+    label: '3→2 역전',
+    short: '3→2',
+    tooltip: '기준 1위 덱이 3위, 이 덱이 2위일 때부터 실제 총점 역전 (2→1·3→1·4→1 포함)',
+    color: '#4ade80',
+    bg: 'rgba(34, 197, 94, 0.14)',
+    border: 'rgba(34, 197, 94, 0.42)',
+  },
+  '2to1': {
+    label: '2→1 역전',
+    short: '2→1',
+    tooltip: '기준 1위 덱이 2위, 이 덱이 1위일 때 실제 총점 역전 (3→1·4→1 포함)',
+    color: '#38bdf8',
+    bg: 'rgba(56, 189, 248, 0.14)',
+    border: 'rgba(56, 189, 248, 0.42)',
+  },
+  '3to1': {
+    label: '3→1 역전',
+    short: '3→1',
+    tooltip: '기준 1위 덱이 3위, 이 덱이 1위일 때 실제 총점 역전 (4→1 포함)',
+    color: '#fbbf24',
+    bg: 'rgba(245, 158, 11, 0.14)',
+    border: 'rgba(245, 158, 11, 0.42)',
+  },
+  '4to1': {
+    label: '4→1 역전',
+    short: '4→1',
+    tooltip: '기준 1위 덱이 4~5위, 이 덱이 1위일 때만 실제 총점 역전',
+    color: '#fb923c',
+    bg: 'rgba(251, 146, 60, 0.14)',
+    border: 'rgba(251, 146, 60, 0.42)',
+  },
+  impossible: {
+    label: '역전 불가',
+    short: '불가',
+    tooltip: '기준 1위 덱이 4~5위, 이 덱이 1위를 해도 실제 총점 역전 불가 (파레토 제외)',
+    color: '#fb7185',
+    bg: 'rgba(244, 63, 94, 0.13)',
+    border: 'rgba(244, 63, 94, 0.38)',
+  },
+};
+
+/**
+ * Extracts official single-mission (missionPattern=1) GEKISO ranking bonus multipliers
+ * for [1st, 2nd, 3rd, 4th/5th] from catalog.liveTools.gekisouRankingScoreBonuses.
+ */
+export function getSingleMissionRankBonusRates(
+  catalog: HaneokaCatalog
+): [number, number, number, number] {
+  const rows = catalog.liveTools?.gekisouRankingScoreBonuses;
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return [...DEFAULT_SINGLE_MISSION_RANK_BONUS_RATES];
+  }
+  const byRank = new Map<number, number>();
+  for (const row of rows) {
+    const raw = (row.raw && typeof row.raw === 'object' ? row.raw : {}) as Record<string, unknown>;
+    const pattern = Number(row.missionPattern ?? raw._missionPattern ?? 0);
+    if (pattern !== 1) continue;
+    const rank = Number(row.rank ?? raw._rank ?? 0);
+    const pct = Number(row.scoreBonusPercent ?? raw._scoreBonusPercent ?? NaN);
+    if (rank >= 1 && rank <= 4 && Number.isFinite(pct) && !byRank.has(rank)) {
+      byRank.set(rank, pct / 100);
+    }
+  }
+  return [
+    byRank.get(1) ?? DEFAULT_SINGLE_MISSION_RANK_BONUS_RATES[0],
+    byRank.get(2) ?? DEFAULT_SINGLE_MISSION_RANK_BONUS_RATES[1],
+    byRank.get(3) ?? DEFAULT_SINGLE_MISSION_RANK_BONUS_RATES[2],
+    byRank.get(4) ?? DEFAULT_SINGLE_MISSION_RANK_BONUS_RATES[3],
+  ];
+}
+
+/**
+ * Computes exact uniform all-section total scores for [1st, 2nd, 3rd, 4th/5th]
+ * from [1,1,1] score and sum of 3 GEKISO section raw scores (zero extra WASM calls).
+ */
+export function computeRankScores(
+  score111: number,
+  gekisoRawSum: number,
+  bonusRates: [number, number, number, number] = DEFAULT_SINGLE_MISSION_RANK_BONUS_RATES
+): { baseScoreMean: number; rankScores: [number, number, number, number] } {
+  const g = Math.max(0, Number.isFinite(gekisoRawSum) ? gekisoRawSum : 0);
+  const baseScoreMean = score111 - bonusRates[0] * g;
+  return {
+    baseScoreMean,
+    rankScores: [
+      score111,
+      baseScoreMean + bonusRates[1] * g,
+      baseScoreMean + bonusRates[2] * g,
+      baseScoreMean + bonusRates[3] * g,
+    ],
+  };
+}
+
+/**
+ * Computes absolute rank-reversal cutoff lines relative to the Base #1 deck.
+ * - 3->2: Base at 3rd vs Candidate at 2nd  -> loss% = (B2 - B3) / B2 * 100
+ * - 2->1: Base at 2nd vs Candidate at 1st  -> loss% = (B1 - B2) / B1 * 100
+ * - 3->1: Base at 3rd vs Candidate at 1st  -> loss% = (B1 - B3) / B1 * 100
+ * - 4->1: Base at 4~5th vs Candidate at 1st -> loss% = (B1 - B4) / B1 * 100
+ */
+export function computeBaseRankCutoffs(
+  baseRankScores: [number, number, number, number]
+): GekisoRankCutoffs {
+  const [b1, b2, b3, b4] = baseRankScores;
+  const round1 = (v: number) => Math.round(Math.max(0, v) * 10) / 10;
+  return {
+    loss3to2: b2 > 0 ? round1(((b2 - b3) / b2) * 100) : 0,
+    loss2to1: b1 > 0 ? round1(((b1 - b2) / b1) * 100) : 0,
+    loss3to1: b1 > 0 ? round1(((b1 - b3) / b1) * 100) : 0,
+    loss4to1: b1 > 0 ? round1(((b1 - b4) / b1) * 100) : 0,
+    score3to2: b2 > 0 ? (b1 * b3) / b2 : b3,
+    score2to1: b2,
+    score3to1: b3,
+    score4to1: b4,
+  };
+}
+
+/**
+ * Classifies the easiest uniform rank-reversal condition under which `entryRankScores`
+ * beats the Base #1 deck's `baseRankScores`.
+ */
+export function classifyRankReversalTier(
+  entryRankScores: [number, number, number, number],
+  baseRankScores: [number, number, number, number]
+): Exclude<RankReversalTier, 'base'> {
+  const [d1, d2] = entryRankScores;
+  const [, b2, b3, b4] = baseRankScores;
+  if (d2 > b3 && d1 > b2) return '3to2';
+  if (d1 > b2) return '2to1';
+  if (d1 > b3) return '3to1';
+  if (d1 > b4) return '4to1';
+  return 'impossible';
+}
+
+export function resolveRuleRankCutoffs(result: {
+  rankCutoffs?: GekisoRankCutoffs;
+  sweepEntries?: SweepDeckEntry[];
+}): GekisoRankCutoffs | null {
+  if (result.rankCutoffs) return result.rankCutoffs;
+  const base = result.sweepEntries?.find((e) => e.kind === 'base');
+  if (base?.rankScores) return computeBaseRankCutoffs(base.rankScores);
+  return null;
+}
+
 export interface RawSweepCandidate {
   label: string;
   kind: SweepDeckEntry['kind'];
@@ -907,6 +1069,9 @@ export interface RawSweepCandidate {
   power: number;
   slotPowers?: number[];
   score: number;
+  baseScoreMean?: number;
+  gekisoRawSum?: number;
+  rankScores?: [number, number, number, number];
   sectionMetric: number;
   sectionMetrics?: [number, number, number];
   missionCount: number;
@@ -1031,7 +1196,18 @@ export function finalizeParetoSweepEntries(
         existing.entry.originRank = c.originRank;
       }
       if (c.proven) existing.entry.proven = true;
-      if (c.score > existing.entry.score) existing.entry.score = c.score;
+      if (c.score > existing.entry.score) {
+        existing.entry.score = c.score;
+        if (c.rankScores) {
+          existing.entry.baseScoreMean = c.baseScoreMean;
+          existing.entry.gekisoRawSum = c.gekisoRawSum;
+          existing.entry.rankScores = c.rankScores;
+        }
+      } else if (!existing.entry.rankScores && c.rankScores) {
+        existing.entry.baseScoreMean = c.baseScoreMean;
+        existing.entry.gekisoRawSum = c.gekisoRawSum;
+        existing.entry.rankScores = c.rankScores;
+      }
       if (c.sectionMetric > existing.entry.sectionMetric) {
         existing.entry.sectionMetric = c.sectionMetric;
         existing.entry.sectionMetrics = c.sectionMetrics;
@@ -1042,6 +1218,7 @@ export function finalizeParetoSweepEntries(
   const baseRecord = merged.get(baseId) ?? [...merged.values()][0];
   const baseScore = baseRecord.entry.score;
   const baseMetric = baseRecord.entry.sectionMetric;
+  const baseRankScores = baseRecord.entry.rankScores;
 
   const entries: SweepDeckEntry[] = [...merged.entries()].map(([id, { entry, sourceMap }]) => {
     const scoreDelta = entry.score - baseScore;
@@ -1053,6 +1230,12 @@ export function finalizeParetoSweepEntries(
       .sort(compareCandidatePriority)
       .map((s) => (s.kind === 'base' ? '기준 1위' : s.label));
     const uniqueSources = [...new Set(sortedSources)];
+    const rankTier: RankReversalTier | undefined =
+      id === baseId
+        ? 'base'
+        : entry.rankScores && baseRankScores
+        ? classifyRankReversalTier(entry.rankScores, baseRankScores)
+        : undefined;
 
     return {
       id,
@@ -1075,6 +1258,10 @@ export function finalizeParetoSweepEntries(
       score: entry.score,
       scoreDelta,
       scoreLossPercent,
+      baseScoreMean: entry.baseScoreMean,
+      gekisoRawSum: entry.gekisoRawSum,
+      rankScores: entry.rankScores,
+      rankTier,
       sectionMetric: entry.sectionMetric,
       sectionMetrics: entry.sectionMetrics,
       sectionMetricGainPercent,
@@ -1085,10 +1272,11 @@ export function finalizeParetoSweepEntries(
     };
   });
 
-  // Pareto dominance test in (score, sectionMetric):
-  // Base deck is always kept on the frontier as the anchor.
-  // Any non-base deck with neither higher sectionMetric nor higher score than base, OR
-  // strictly dominated by another deck on BOTH axes, is marked pareto = false.
+  // Pareto dominance + Rank-reversal reachability test:
+  // 1) Base deck is always kept on the frontier as the anchor.
+  // 2) Any non-base deck strictly dominated in (score, sectionMetric) by a valid deck is excluded ('dominated').
+  // 3) Any non-base deck that cannot beat Base #1 even jumping 4~5th -> 1st ('impossible') is also
+  //    excluded from Pareto ('unreachable'), treated identically to dominated candidates.
   const SCORE_EPS = 1;
   const METRIC_EPS = 0.05;
 
@@ -1099,6 +1287,7 @@ export function finalizeParetoSweepEntries(
     }
     if (b.sectionMetric <= baseMetric + METRIC_EPS && b.score <= baseScore + SCORE_EPS) {
       b.pareto = false;
+      b.nonParetoReason = 'dominated';
       continue;
     }
     for (const a of entries) {
@@ -1108,8 +1297,13 @@ export function finalizeParetoSweepEntries(
       const gtEither = a.score > b.score + SCORE_EPS || a.sectionMetric > b.sectionMetric + METRIC_EPS;
       if (geScore && geMetric && gtEither) {
         b.pareto = false;
+        b.nonParetoReason = 'dominated';
         break;
       }
+    }
+    if (b.pareto && b.rankTier === 'impossible') {
+      b.pareto = false;
+      b.nonParetoReason = 'unreachable';
     }
   }
 
@@ -1119,7 +1313,8 @@ export function finalizeParetoSweepEntries(
       // Frontier: highest score (base) at top -> descending score / ascending sectionMetric staircase
       return b.score - a.score || a.sectionMetric - b.sectionMetric;
     }
-    return b.sectionMetric - a.sectionMetric || b.score - a.score;
+    // Non-Pareto: unreachable (ranked by score DESC) & dominated
+    return b.score - a.score || b.sectionMetric - a.sectionMetric;
   });
 
   return entries;

@@ -315,6 +315,21 @@ export interface SweepLuckDetail {
   powerIndex: number; // G * M contribution estimate
 }
 
+export type RankReversalTier = 'base' | '3to2' | '2to1' | '3to1' | '4to1' | 'impossible';
+
+export interface GekisoRankCutoffs {
+  /** Absolute total-score loss % thresholds relative to Base #1 deck */
+  loss3to2: number;
+  loss2to1: number;
+  loss3to1: number;
+  loss4to1: number;
+  /** Corresponding absolute score thresholds for xMode='score' */
+  score3to2: number;
+  score2to1: number;
+  score3to1: number;
+  score4to1: number;
+}
+
 export interface SweepDeckEntry {
   id: string;
   label: string;
@@ -331,6 +346,16 @@ export interface SweepDeckEntry {
   score: number;
   scoreDelta: number;
   scoreLossPercent: number;
+  /** Non-bonus raw live score mean (so score(rank) = baseScoreMean + bonusRate(rank) * gekisoRawSum) */
+  baseScoreMean?: number;
+  /** Sum of 1st+2nd+3rd GEKISO section raw scores (before ranking bonus multiplier) */
+  gekisoRawSum?: number;
+  /** Uniform all-section total scores for [1st, 2nd, 3rd, 4th/5th] */
+  rankScores?: [number, number, number, number];
+  /** Easiest uniform rank-reversal condition vs Base #1 deck */
+  rankTier?: RankReversalTier;
+  /** Reason this deck was excluded from Pareto (only set when pareto === false) */
+  nonParetoReason?: 'dominated' | 'unreachable';
   sectionMetric: number; // real WASM section metric average (JUST count / COMBO / LUCK pt)
   sectionMetrics?: [number, number, number];
   sectionMetricGainPercent: number;
@@ -481,6 +506,8 @@ export interface RuleResult {
   sweepStageText?: string;
   sweepEntries?: SweepDeckEntry[];
   sweepElapsedMs?: number;
+  /** Absolute rank-reversal cutoff lines derived from Base #1 deck */
+  rankCutoffs?: GekisoRankCutoffs;
   /** Stage-3 low-priority member growth & Pareto improvement potential analysis */
   growthStatus?: 'idle' | 'running' | 'done' | 'error';
   growthStageText?: string;
@@ -674,6 +701,14 @@ export interface HaneokaCatalog {
       noteSimulateJudgement: number;
       beforeMs: number;
       afterMs: number;
+    }[];
+    gekisouRankingScoreBonuses?: {
+      id?: number;
+      missionPattern?: number;
+      count?: number;
+      rank?: number;
+      scoreBonusPercent?: number;
+      raw?: Record<string, unknown>;
     }[];
     [k: string]: unknown;
   };
