@@ -21,6 +21,7 @@ interface RuleSettingsModalProps {
   mission: MissionKey;
   settings: RuleSettings;
   box: TeamDataSnapshot;
+  isRuleRunning?: boolean;
   onSave: (next: RuleSettings, runNow: boolean) => void;
   onCopyToSameMission: (next: RuleSettings) => void;
   onClose: () => void;
@@ -33,6 +34,7 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
   mission,
   settings,
   box,
+  isRuleRunning = false,
   onSave,
   onCopyToSameMission,
   onClose,
@@ -787,8 +789,17 @@ export const RuleSettingsModal: React.FC<RuleSettingsModalProps> = ({
             <button type="button" className="btn btn--sm" onClick={() => handleApply(false)}>
               저장만
             </button>
-            <button type="button" className="btn btn--primary btn--sm" onClick={() => handleApply(true)}>
-              저장 후 이 규칙 계산
+            <button
+              type="button"
+              className="btn btn--primary btn--sm"
+              title={
+                isRuleRunning
+                  ? '진행 중인 다른 규칙은 유지되며, 이 규칙의 기존 계산을 취소하고 1단계부터 다시 계산합니다'
+                  : '진행 중인 다른 규칙 계산을 유지한 채 이 규칙을 대기열에 추가해 계산합니다'
+              }
+              onClick={() => handleApply(true)}
+            >
+              {isRuleRunning ? '저장 후 처음부터 다시 계산' : '저장 후 이 규칙 계산'}
             </button>
           </div>
         </div>

@@ -217,6 +217,83 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
+interface SessionRuleTracker {
+  epoch: number;
+  active: boolean;
+  plannedStage2: boolean;
+  plannedStage3: boolean;
+  stage1Done: boolean;
+  stage2Done: boolean;
+  stage3Done: boolean;
+}
+
+interface PreRunBaseline {
+  prevResult: RuleResult | undefined;
+  prevSnap: DeckSnapshot | null;
+  prevSel: DeckSelection | null;
+  prevMusicType: number | undefined;
+}
+
+function computeSingleRuleHash(params: {
+  catalog: HaneokaCatalog;
+  server: ServerId;
+  engineVersion: string;
+  bandId: BandId;
+  mission: MissionKey;
+  musicType: number;
+  settings: RuleSettings;
+  box: TeamDataSnapshot;
+}): string {
+  const { catalog, server, engineVersion, bandId, mission, musicType, settings, box } = params;
+  const effBox = settings.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
+  const bandMembers = effBox.members.filter(
+    (cm) => catalog.members[String(cm.cardId)]?.bandId === bandId
+  );
+  const justRes = resolveJustWindow(catalog, bandId, settings, effBox.snaps);
+  const justTiers =
+    mission === 'just' ? getSteadyJustSnapTiers(catalog, bandId, effBox.snaps, settings) : undefined;
+  const justSnapTiersSig = justTiers
+    ? justTiers.map((t) => `${t.snapCount}:${t.percent}`).join(',')
+    : undefined;
+  const customOppSig =
+    settings.mode === 'battle' && settings.battleSource === 'custom'
+      ? settings.battleCustomOpponentIds.map((id) => box.teams.find((t) => t.id === id))
+      : null;
+  return computeRuleInputHash({
+    server,
+    releaseId: catalog.identity.releaseId,
+    engineVersion,
+    bandId,
+    mission,
+    musicType,
+    settings,
+    bandMembers,
+    snaps: effBox.snaps,
+    player: effBox.player,
+    resolvedJustMs: justRes.minimumMs,
+    justSnapTiersSig,
+    customOpponentSig: customOppSig,
+  });
+}
+
+function sanitizeRestoredResult(res: RuleResult): RuleResult {
+  return {
+    ...res,
+    status:
+      res.status === 'running' || res.status === 'queued'
+        ? res.hits.length
+          ? 'done'
+          : 'idle'
+        : res.status,
+    stageText: undefined,
+    sweepStatus: res.sweepStatus === 'running' ? 'idle' : res.sweepStatus,
+    sweepStageText: undefined,
+    growthStatus:
+      res.growthStatus === 'running' ? (res.growthAnalysis ? 'done' : 'idle') : res.growthStatus,
+    growthStageText: undefined,
+  };
+}
+
 export default function App() {
   const [server, setServer] = useState<ServerId>(() => {
     const saved = localStorage.getItem(LS_SERVER);
@@ -282,6 +359,10 @@ export default function App() {
   resultsRef.current = results;
   const ghConfigRef = useRef(ghConfig);
   ghConfigRef.current = ghConfig;
+  const manifestRef = useRef(manifest);
+  manifestRef.current = manifest;
+  const pendingReasonsRef = useRef(pendingReasons);
+  pendingReasonsRef.current = pendingReasons;
 
   // GitHub sync serialization & stale-response protection
   const ghEpochRef = useRef(0);
@@ -323,9 +404,10 @@ export default function App() {
     return [...new Set(presets.filter((n) => n >= 1 && n <= cap))].sort((a, b) => a - b);
   }, [hwThreads]);
 
-  // Batch run state
+  // Batch / per-rule concurrent queue state
   const [batchRunning, setBatchRunning] = useState(false);
   const [batchProgress, setBatchProgress] = useState<{
+    activeCount: number;
     stage1Done: number;
     stage1Total: number;
     stage2Done: number;
@@ -335,6 +417,7 @@ export default function App() {
     startedAt: number;
     elapsedMs: number;
   }>({
+    activeCount: 0,
     stage1Done: 0,
     stage1Total: 0,
     stage2Done: 0,
@@ -344,7 +427,15 @@ export default function App() {
     startedAt: 0,
     elapsedMs: 0,
   });
-  const batchAbortRef = useRef<AbortController | null>(null);
+  // Per-rule execution slots so enqueueing/restarting a rule never aborts unrelated running rules,
+  // while restarting an already-running rule cleanly cancels its previous run first.
+  const ruleAbortMapRef = useRef<Partial<Record<RuleId, AbortController>>>({});
+  const ruleEpochMapRef = useRef<Partial<Record<RuleId, number>>>({});
+  const ruleActiveHashMapRef = useRef<Partial<Record<RuleId, string>>>({});
+  const preRunBaselineRef = useRef<Partial<Record<RuleId, PreRunBaseline>>>({});
+  const sessionRulesRef = useRef<Map<RuleId, SessionRuleTracker>>(new Map());
+  const sessionStartedAtRef = useRef<number>(0);
+  const sessionTimerRef = useRef<number | null>(null);
   // Per-rule Stage 3 concurrency & cache refs (switching JUST snap-count main deck immediately
   // supersedes any in-flight Stage 3 for that rule without disturbing other rules)
   const stage3AbortMapRef = useRef<Partial<Record<RuleId, AbortController>>>({});
@@ -353,9 +444,108 @@ export default function App() {
   const stage3CacheRef = useRef<Map<string, RuleGrowthAnalysis>>(new Map());
   const autoHealAttemptedRef = useRef<Partial<Record<RuleId, string>>>({});
   const ruleHashesRef = useRef<Record<RuleId, string>>({} as Record<RuleId, string>);
+  const workerSettingRef = useRef(workerSetting);
+  workerSettingRef.current = workerSetting;
   const pendingChangesRef = useRef<BoxChangeEntry[]>([]);
   const pushTimerRef = useRef<number | null>(null);
   const lastFocusPullRef = useRef<number>(0);
+
+  const syncBatchProgressState = useCallback(() => {
+    const map = sessionRulesRef.current;
+    let activeCount = 0;
+    let stage1Done = 0;
+    let stage1Total = 0;
+    let stage2Done = 0;
+    let stage2Total = 0;
+    let stage3Done = 0;
+    let stage3Total = 0;
+    for (const t of map.values()) {
+      if (t.active) activeCount++;
+      stage1Total++;
+      if (t.stage1Done) stage1Done++;
+      if (t.plannedStage2) {
+        stage2Total++;
+        if (t.stage2Done) stage2Done++;
+      }
+      if (t.plannedStage3) {
+        stage3Total++;
+        if (t.stage3Done) stage3Done++;
+      }
+    }
+    if (activeCount === 0) {
+      if (sessionTimerRef.current !== null) {
+        window.clearInterval(sessionTimerRef.current);
+        sessionTimerRef.current = null;
+      }
+      map.clear();
+      setBatchRunning(false);
+      setBatchProgress({
+        activeCount: 0,
+        stage1Done: 0,
+        stage1Total: 0,
+        stage2Done: 0,
+        stage2Total: 0,
+        stage3Done: 0,
+        stage3Total: 0,
+        startedAt: 0,
+        elapsedMs: 0,
+      });
+      return false;
+    }
+    const startedAt = sessionStartedAtRef.current;
+    setBatchRunning(true);
+    setBatchProgress({
+      activeCount,
+      stage1Done,
+      stage1Total,
+      stage2Done,
+      stage2Total,
+      stage3Done,
+      stage3Total,
+      startedAt,
+      elapsedMs: Math.round(performance.now() - startedAt),
+    });
+    if (sessionTimerRef.current === null) {
+      sessionTimerRef.current = window.setInterval(() => {
+        if (sessionRulesRef.current.size === 0) return;
+        setBatchProgress((p) => ({
+          ...p,
+          elapsedMs: Math.round(performance.now() - sessionStartedAtRef.current),
+        }));
+      }, 150);
+    }
+    return true;
+  }, []);
+
+  const abortAllRuleRuns = useCallback((resetUiState: boolean) => {
+    for (const [k, ac] of Object.entries(ruleAbortMapRef.current)) {
+      const rid = k as RuleId;
+      ruleEpochMapRef.current[rid] = (ruleEpochMapRef.current[rid] ?? 0) + 1;
+      ac?.abort();
+    }
+    ruleAbortMapRef.current = {};
+    ruleActiveHashMapRef.current = {};
+    preRunBaselineRef.current = {};
+    sessionRulesRef.current.clear();
+    if (sessionTimerRef.current !== null) {
+      window.clearInterval(sessionTimerRef.current);
+      sessionTimerRef.current = null;
+    }
+    if (resetUiState) {
+      setBatchRunning(false);
+      setBatchProgress({
+        activeCount: 0,
+        stage1Done: 0,
+        stage1Total: 0,
+        stage2Done: 0,
+        stage2Total: 0,
+        stage3Done: 0,
+        stage3Total: 0,
+        startedAt: 0,
+        elapsedMs: 0,
+      });
+    }
+  }, []);
 
   const beginStage3Slot = useCallback(
     (rid: RuleId, targetSnap: number | undefined, parentSignal?: AbortSignal) => {
@@ -428,8 +618,9 @@ export default function App() {
   // Switch server persistence (flushes pending edits for the outgoing server & isolates async epochs)
   const handleServerChange = (next: ServerId) => {
     if (next === server) return;
-    batchAbortRef.current?.abort();
+    abortAllRuleRuns(true);
     abortAllStage3(true);
+    arenaEnginePool.cancelAll();
 
     // Cancel pending timers for the outgoing server and fire detached best-effort flushes
     const prevServer = serverRef.current;
@@ -577,6 +768,24 @@ export default function App() {
     []
   );
 
+  // Synchronously keeps resultsRef.current in lockstep with React state so concurrent runners,
+  // cloud merge active-rule guards, and baseline snapshots never read stale status.
+  const updateResults = useCallback(
+    (
+      updater: (prev: Partial<Record<RuleId, RuleResult>>) => Partial<Record<RuleId, RuleResult>>,
+      persistServer?: ServerId
+    ) => {
+      const next = updater(resultsRef.current);
+      if (next === resultsRef.current) return;
+      resultsRef.current = next;
+      setResults(next);
+      if (persistServer) {
+        void persistResults(persistServer, next);
+      }
+    },
+    [persistResults]
+  );
+
   // Initial load: Version-Check-First Catalog & Engine Manifest + Cached Box/Results + Silent WASM warmup
   useEffect(() => {
     let cancelled = false;
@@ -716,6 +925,10 @@ export default function App() {
 
   const effectiveMusicType = attrOverride ?? activeArena?.musicType ?? 99;
   const musicTypeMeta = MUSIC_TYPE_META[effectiveMusicType] ?? MUSIC_TYPE_META[99];
+  const effectiveMusicTypeRef = useRef(effectiveMusicType);
+  effectiveMusicTypeRef.current = effectiveMusicType;
+  const activeArenaRef = useRef(activeArena);
+  activeArenaRef.current = activeArena;
 
   // Mutual-recursion runner refs for serialized Haneoka & GitHub sync queues
   const pullHaneokaRunnerRef = useRef<(silent?: boolean) => Promise<void>>(async () => {});
@@ -1194,7 +1407,10 @@ export default function App() {
       if (pushTimerRef.current !== null && pendingChangesRef.current.length > 0) {
         void pushHaneokaRunnerRef.current({ keepalive: true });
       }
-      if (ghPushTimerRef.current !== null) {
+      if (
+        ghPushTimerRef.current !== null ||
+        ghMutationSeqRef.current > ghPushedSeqRef.current
+      ) {
         void pushGitHubRunnerRef.current(true, { keepalive: true });
       }
     };
@@ -1233,14 +1449,16 @@ export default function App() {
     };
   }, []);
 
-  // Clean up timers and in-flight Stage 3 jobs on unmount
+  // Clean up timers and in-flight jobs on unmount
   useEffect(() => {
     return () => {
       if (pushTimerRef.current !== null) window.clearTimeout(pushTimerRef.current);
       if (ghPushTimerRef.current !== null) window.clearTimeout(ghPushTimerRef.current);
+      abortAllRuleRuns(false);
       abortAllStage3(false);
+      arenaEnginePool.cancelAll();
     };
-  }, [abortAllStage3]);
+  }, [abortAllRuleRuns, abortAllStage3]);
 
   const handleApplyBoxEdits = useCallback(
     (
@@ -1312,42 +1530,19 @@ export default function App() {
     const out = {} as Record<RuleId, string>;
     if (!catalog || !box) return out;
     const engineVersion = manifest?.modelVersion ?? 'pending';
-    const releaseId = catalog.identity.releaseId;
 
     for (const bandId of BAND_IDS) {
       for (const m of MISSION_ORDER) {
         const rid = makeRuleId(bandId, m.key);
-        const cfg = ruleSettings[rid];
-        const effBox = cfg.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
-        const bandMembers = effBox.members.filter(
-          (cm) => catalog.members[String(cm.cardId)]?.bandId === bandId
-        );
-        const justRes = resolveJustWindow(catalog, bandId, cfg, effBox.snaps);
-        const justTiers =
-          m.key === 'just'
-            ? getSteadyJustSnapTiers(catalog, bandId, effBox.snaps, cfg)
-            : undefined;
-        const justSnapTiersSig = justTiers
-          ? justTiers.map((t) => `${t.snapCount}:${t.percent}`).join(',')
-          : undefined;
-        const customOppSig =
-          cfg.mode === 'battle' && cfg.battleSource === 'custom'
-            ? cfg.battleCustomOpponentIds.map((id) => box.teams.find((t) => t.id === id))
-            : null;
-        out[rid] = computeRuleInputHash({
+        out[rid] = computeSingleRuleHash({
+          catalog,
           server,
-          releaseId,
           engineVersion,
           bandId,
           mission: m.key,
           musicType: effectiveMusicType,
-          settings: cfg,
-          bandMembers,
-          snaps: effBox.snaps,
-          player: effBox.player,
-          resolvedJustMs: justRes.minimumMs,
-          justSnapTiersSig,
-          customOpponentSig: customOppSig,
+          settings: ruleSettings[rid],
+          box,
         });
       }
     }
@@ -1370,6 +1565,30 @@ export default function App() {
     return list;
   }, [results, ruleHashes]);
 
+  // Dirty rules that are NOT already running up-to-date (if a running rule's inputs changed
+  // after it started, it IS included so clicking "변경 규칙 추가" restarts that stale rule).
+  const actionableDirtyRuleIds = useMemo(() => {
+    return dirtyRuleIds.filter((rid) => {
+      if (!ruleAbortMapRef.current[rid]) return true;
+      const runningHash = ruleActiveHashMapRef.current[rid];
+      const latestHash = ruleHashes[rid];
+      return Boolean(latestHash && runningHash && runningHash !== latestHash);
+    });
+  }, [dirtyRuleIds, ruleHashes, batchProgress]);
+
+  const hasAnyWorkerActivity = useMemo(
+    () =>
+      batchRunning ||
+      Object.values(results).some(
+        (r) =>
+          r?.status === 'running' ||
+          r?.status === 'queued' ||
+          r?.sweepStatus === 'running' ||
+          r?.growthStatus === 'running'
+      ),
+    [batchRunning, results]
+  );
+
   const unacknowledgedDiffCount = useMemo(
     () =>
       Object.values(results).filter(
@@ -1378,257 +1597,442 @@ export default function App() {
     [results]
   );
 
-  // Core runner: execute any subset (1 rule, dirty rules, or all 15 rules) in parallel!
+  const isCurrentRuleRun = useCallback(
+    (rid: RuleId, runEpoch: number, targetServer: ServerId) =>
+      ruleEpochMapRef.current[rid] === runEpoch && serverRef.current === targetServer,
+    []
+  );
+
+  // Cancel a specific subset of rules (or all active rules) without disturbing unrelated rules.
+  const cancelRuleRuns = useCallback(
+    (targetIds: RuleId[], options?: { restoreUi?: boolean }) => {
+      const uniqueIds = [...new Set(targetIds)];
+      if (!uniqueIds.length) return;
+      const restoreUi = options?.restoreUi ?? true;
+      const targetServer = serverRef.current;
+
+      for (const rid of uniqueIds) {
+        ruleEpochMapRef.current[rid] = (ruleEpochMapRef.current[rid] ?? 0) + 1;
+        ruleAbortMapRef.current[rid]?.abort();
+        delete ruleAbortMapRef.current[rid];
+        delete ruleActiveHashMapRef.current[rid];
+
+        stage3AbortMapRef.current[rid]?.abort();
+        delete stage3AbortMapRef.current[rid];
+        delete stage3TargetSnapMapRef.current[rid];
+        stage3EpochMapRef.current[rid] = (stage3EpochMapRef.current[rid] ?? 0) + 1;
+
+        sessionRulesRef.current.delete(rid);
+      }
+
+      if (restoreUi && serverRef.current === targetServer) {
+        updateResults((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const rid of uniqueIds) {
+            const cur = prev[rid];
+            const baseline = preRunBaselineRef.current[rid];
+            delete preRunBaselineRef.current[rid];
+            if (!cur) continue;
+
+            if (cur.status === 'queued' || cur.status === 'running') {
+              changed = true;
+              if (baseline?.prevResult) {
+                const restored = sanitizeRestoredResult(baseline.prevResult);
+                // Preserve any manual deck selection change performed while Stage 1 was running
+                if (
+                  (cur.selectedDeckUpdatedAt ?? 0) > (restored.selectedDeckUpdatedAt ?? 0)
+                ) {
+                  restored.selectedDeck = cur.selectedDeck ?? null;
+                  restored.selectedDeckUpdatedAt = cur.selectedDeckUpdatedAt;
+                  restored.selectionResolution = cur.selectionResolution ?? null;
+                }
+                next[rid] = restored;
+              } else {
+                next[rid] = {
+                  ...cur,
+                  status: 'idle',
+                  hits: [],
+                  stageText: '중단됨',
+                  sweepStatus: 'idle',
+                  sweepStageText: undefined,
+                  growthStatus: 'idle',
+                  growthStageText: undefined,
+                };
+              }
+            } else if (cur.sweepStatus === 'running' || cur.growthStatus === 'running') {
+              changed = true;
+              next[rid] = {
+                ...cur,
+                sweepStatus: cur.sweepStatus === 'running' ? 'idle' : cur.sweepStatus,
+                sweepStageText: undefined,
+                growthStatus:
+                  cur.growthStatus === 'running'
+                    ? cur.growthAnalysis
+                      ? 'done'
+                      : 'idle'
+                    : cur.growthStatus,
+                growthStageText: undefined,
+              };
+            }
+          }
+          return changed ? next : prev;
+        });
+      } else {
+        for (const rid of uniqueIds) {
+          delete preRunBaselineRef.current[rid];
+        }
+      }
+
+      const stillRunning = syncBatchProgressState();
+      if (!stillRunning && ghMutationSeqRef.current > ghPushedSeqRef.current) {
+        scheduleGhPush(1500);
+      }
+    },
+    [scheduleGhPush, syncBatchProgressState, updateResults]
+  );
+
+  // Core runner: enqueue any subset (1 rule, dirty rules, or all 15 rules) onto the shared
+  // worker pool WITHOUT interrupting unrelated running rules. If any target rule is already
+  // running (Stage 1/2/3), only that rule's old calculation is cancelled and restarted from Stage 1.
   const runRules = useCallback(
     async (
       targetIds: RuleId[],
       overrideSettingsMap?: Record<RuleId, RuleSettings>,
       overrideReason?: ChangeReason
     ) => {
-      if (!catalog || !box || !targetIds.length) return;
-      batchAbortRef.current?.abort();
-      for (const rid of targetIds) {
+      const cat = catalogRef.current;
+      const runBox = boxRef.current;
+      const uniqueIds = [...new Set(targetIds)];
+      if (!cat || !runBox || !uniqueIds.length) return;
+
+      const targetServer = serverRef.current;
+      const settingsSource = overrideSettingsMap ?? ruleSettingsRef.current;
+      const runMusicType = effectiveMusicTypeRef.current;
+      const runArena = activeArenaRef.current;
+      const runHasUserBox = hasUserBoxRef.current;
+      const runStartedEpochMs = Date.now();
+      const initialEngineVersion = manifestRef.current?.modelVersion ?? 'pending';
+
+      const hasActiveSession = [...sessionRulesRef.current.values()].some((t) => t.active);
+      if (!hasActiveSession) {
+        sessionRulesRef.current.clear();
+        sessionStartedAtRef.current = performance.now();
+      }
+
+      // Per-rule launch descriptors: cancel ONLY rules in `uniqueIds` that are already running
+      const launches: Array<{
+        rid: RuleId;
+        bandId: BandId;
+        mission: MissionKey;
+        cfg: RuleSettings;
+        ac: AbortController;
+        epoch: number;
+        plannedStage2: boolean;
+        plannedStage3: boolean;
+        tracker: SessionRuleTracker;
+        prevSnap: DeckSnapshot | null;
+        prevSel: DeckSelection | null;
+        prevMusicType: number | undefined;
+      }> = [];
+
+      for (const rid of uniqueIds) {
+        const [bStr, mKey] = rid.split(':') as [string, MissionKey];
+        const bandId = Number(bStr) as BandId;
+        const cfg = settingsSource[rid];
+        const plannedStage2 = cfg.autoSweep;
+        const plannedStage3 = runHasUserBox && cfg.scope !== 'theoretical';
+
+        // 1) Bump epoch & cancel ONLY this rule's prior Stage 1/2/3 tasks (never other rules!)
+        const nextEpoch = (ruleEpochMapRef.current[rid] ?? 0) + 1;
+        ruleEpochMapRef.current[rid] = nextEpoch;
+        ruleAbortMapRef.current[rid]?.abort();
+
         stage3AbortMapRef.current[rid]?.abort();
         delete stage3AbortMapRef.current[rid];
         delete stage3TargetSnapMapRef.current[rid];
         stage3EpochMapRef.current[rid] = (stage3EpochMapRef.current[rid] ?? 0) + 1;
         delete autoHealAttemptedRef.current[rid];
-      }
-      const abortCtrl = new AbortController();
-      batchAbortRef.current = abortCtrl;
-      const runStartedEpochMs = Date.now();
 
-      setBatchRunning(true);
-      const startedAt = performance.now();
-      const settingsSource = overrideSettingsMap ?? ruleSettings;
-      const expectedStage2Total = targetIds.filter((rid) => settingsSource[rid].autoSweep).length;
-      const expectedStage3Total = hasUserBox
-        ? targetIds.filter((rid) => settingsSource[rid].scope !== 'theoretical').length
-        : 0;
-      setBatchProgress({
-        stage1Done: 0,
-        stage1Total: targetIds.length,
-        stage2Done: 0,
-        stage2Total: expectedStage2Total,
-        stage3Done: 0,
-        stage3Total: expectedStage3Total,
-        startedAt,
-        elapsedMs: 0,
-      });
-
-      const timer = window.setInterval(() => {
-        setBatchProgress((p) => ({ ...p, elapsedMs: Math.round(performance.now() - p.startedAt) }));
-      }, 150);
-
-      try {
-        // Capture previous ACTIVE deck snapshots & selections BEFORE overwriting with live previews
-        const prevSnapshots = new Map<RuleId, DeckSnapshot | null>();
-        const prevSelections = new Map<RuleId, DeckSelection | null>();
-        const prevMusicTypes = new Map<RuleId, number>();
-        for (const rid of targetIds) {
-          const prev = resultsRef.current[rid] ?? results[rid];
-          prevSnapshots.set(rid, extractActiveDeckSnapshot(prev, settingsSource[rid].battleSort));
-          prevSelections.set(rid, prev?.selectedDeck ?? null);
-          if (prev) prevMusicTypes.set(rid, prev.musicType);
+        // 2) Capture pre-run baseline once (if restarting mid-Stage-1, preserve original committed baseline)
+        let baseline = preRunBaselineRef.current[rid];
+        if (!baseline) {
+          const existing = resultsRef.current[rid];
+          baseline = {
+            prevResult: existing,
+            prevSnap: extractActiveDeckSnapshot(existing, cfg.battleSort),
+            prevSel: existing?.selectedDeck ?? null,
+            prevMusicType: existing?.musicType,
+          };
+          preRunBaselineRef.current[rid] = baseline;
         }
 
-        // Immediately mark target rules as queued and clear stale Stage-2 UI at t=0
-        // (preserve existing selectedDeck so active adopted cards do not flash back to #1 while running)
-        setResults((prev) => {
-          const next = { ...prev };
-          for (const rid of targetIds) {
-            const [bStr, mKey] = rid.split(':') as [string, MissionKey];
-            const existing = prev[rid];
-            next[rid] = {
-              ruleId: rid,
-              bandId: Number(bStr) as BandId,
-              mission: mKey,
-              musicType: effectiveMusicType,
-              inputHash: existing?.inputHash ?? '',
-              engineVersion: existing?.engineVersion ?? '',
-              releaseId: catalog.identity.releaseId,
-              status: 'queued',
-              stageText: '대기 중…',
-              proven: false,
-              elapsedMs: 0,
-              hits: existing?.hits ?? [],
-              battleRows: existing?.battleRows,
-              justSnapTiers: undefined,
-              baseSectionMetric: undefined,
-              baseSectionMetrics: undefined,
-              sweepStatus: 'idle',
-              sweepStageText: undefined,
-              sweepEntries: undefined,
-              sweepElapsedMs: undefined,
-              rankCutoffs: undefined,
-              growthStatus: 'idle',
-              growthStageText: undefined,
-              growthAnalysis: undefined,
-              selectedDeck: existing?.selectedDeck ?? null,
-              selectedDeckUpdatedAt: existing?.selectedDeckUpdatedAt,
-              selectionResolution: existing?.selectionResolution ?? null,
-              computedAt: existing?.computedAt ?? 0,
-              diff: existing?.diff ?? null,
-            };
-          }
-          return next;
+        // 3) Create per-rule controller & register in shared session progress tracker
+        const ac = new AbortController();
+        ruleAbortMapRef.current[rid] = ac;
+        ruleActiveHashMapRef.current[rid] = computeSingleRuleHash({
+          catalog: cat,
+          server: targetServer,
+          engineVersion: initialEngineVersion,
+          bandId,
+          mission: mKey,
+          musicType: runMusicType,
+          settings: cfg,
+          box: runBox,
         });
 
-        arenaEnginePool.setDesiredWorkers(workerSetting);
-        const mf = await arenaEnginePool.ensureReady(
-          catalog,
+        const tracker: SessionRuleTracker = {
+          epoch: nextEpoch,
+          active: true,
+          plannedStage2,
+          plannedStage3,
+          stage1Done: false,
+          stage2Done: false,
+          stage3Done: false,
+        };
+        sessionRulesRef.current.set(rid, tracker);
+
+        launches.push({
+          rid,
+          bandId,
+          mission: mKey,
+          cfg,
+          ac,
+          epoch: nextEpoch,
+          plannedStage2,
+          plannedStage3,
+          tracker,
+          prevSnap: baseline.prevSnap,
+          prevSel: baseline.prevSel,
+          prevMusicType: baseline.prevMusicType,
+        });
+      }
+
+      // Immediately mark ONLY target rules as queued and clear stale Stage-2/3 UI at t=0
+      // (preserve existing hits & selectedDeck so active adopted cards do not flash while running)
+      updateResults((prev) => {
+        const next = { ...prev };
+        for (const item of launches) {
+          const existing = prev[item.rid];
+          next[item.rid] = {
+            ruleId: item.rid,
+            bandId: item.bandId,
+            mission: item.mission,
+            musicType: runMusicType,
+            inputHash: existing?.inputHash ?? '',
+            engineVersion: existing?.engineVersion ?? '',
+            releaseId: cat.identity.releaseId,
+            status: 'queued',
+            stageText: '대기 중…',
+            proven: false,
+            elapsedMs: 0,
+            hits: existing?.hits ?? [],
+            battleRows: existing?.battleRows,
+            justSnapTiers: undefined,
+            baseSectionMetric: undefined,
+            baseSectionMetrics: undefined,
+            sweepStatus: 'idle',
+            sweepStageText: undefined,
+            sweepEntries: undefined,
+            sweepElapsedMs: undefined,
+            rankCutoffs: undefined,
+            growthStatus: 'idle',
+            growthStageText: undefined,
+            growthAnalysis: undefined,
+            selectedDeck: existing?.selectedDeck ?? null,
+            selectedDeckUpdatedAt: existing?.selectedDeckUpdatedAt,
+            selectionResolution: existing?.selectionResolution ?? null,
+            computedAt: existing?.computedAt ?? 0,
+            diff: existing?.diff ?? null,
+          };
+        }
+        return next;
+      });
+      syncBatchProgressState();
+
+      // Initialize / reuse shared worker pool (no-op if already initialized for this catalog)
+      let mf: EngineManifest;
+      try {
+        arenaEnginePool.setDesiredWorkers(workerSettingRef.current);
+        mf = await arenaEnginePool.ensureReady(
+          cat,
           (msg) => {
-            setResults((prev) => {
+            if (serverRef.current !== targetServer) return;
+            updateResults((prev) => {
+              let changed = false;
               const next = { ...prev };
-              for (const rid of targetIds) {
-                if (next[rid] && next[rid]!.status === 'queued') {
-                  next[rid] = { ...next[rid]!, stageText: msg };
+              for (const item of launches) {
+                if (
+                  isCurrentRuleRun(item.rid, item.epoch, targetServer) &&
+                  next[item.rid]?.status === 'queued'
+                ) {
+                  next[item.rid] = { ...next[item.rid]!, stageText: msg };
+                  changed = true;
                 }
               }
-              return next;
+              return changed ? next : prev;
             });
           },
-          manifest
+          manifestRef.current
         );
+        if (serverRef.current !== targetServer) return;
+        manifestRef.current = mf;
         setManifest(mf);
+      } catch (err) {
+        if (serverRef.current !== targetServer) return;
+        const isAbort = (err as Error)?.name === 'AbortError';
+        const errMsg = err instanceof Error ? err.message : String(err);
+        updateResults((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const item of launches) {
+            if (!isCurrentRuleRun(item.rid, item.epoch, targetServer)) continue;
+            if (ruleAbortMapRef.current[item.rid] === item.ac) {
+              delete ruleAbortMapRef.current[item.rid];
+            }
+            delete ruleActiveHashMapRef.current[item.rid];
+            delete preRunBaselineRef.current[item.rid];
+            item.tracker.active = false;
+            item.tracker.plannedStage2 = false;
+            item.tracker.plannedStage3 = false;
+            if (!isAbort && next[item.rid]) {
+              next[item.rid] = {
+                ...next[item.rid]!,
+                status: 'error',
+                stageText: undefined,
+                sweepStatus: 'idle',
+                error: errMsg,
+              };
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+        syncBatchProgressState();
+        return;
+      }
 
-        // Pre-warm charts for unique bands in parallel first (eliminates redundant downloads!)
-        const uniqueBands = [
-          ...new Set(targetIds.map((rid) => Number(rid.split(':')[0]) as BandId)),
-        ];
-        await Promise.all(
-          uniqueBands.map((bid) =>
-            arenaEnginePool.loadBandCharts(catalog, getBandExpertSongs(catalog, bid), abortCtrl.signal)
-          )
-        );
+      // CONTINUOUS PER-RULE 3-STAGE PIPELINE:
+      // Each rule runs independently through 1 (priority=0) -> 2 (priority=5..100) -> 3 (priority=200+)
+      // on the shared worker pool without interfering with any other running rules.
+      await Promise.all(
+        launches.map(async (item) => {
+          const { rid, bandId, mission: mKey, cfg, ac, epoch: runEpoch, tracker } = item;
+          try {
+            if (!isCurrentRuleRun(rid, runEpoch, targetServer) || ac.signal.aborted) return;
 
-        let stage1DoneCount = 0;
-        let stage2DoneCount = 0;
-        let stage3DoneCount = 0;
-
-        // CONTINUOUS 3-STAGE PIPELINE:
-        // Each rule flows 1 (priority=0) -> 2 (priority=5..100) -> 3 (priority=200+) immediately so
-        // tail idle workers stay saturated while Stage 1 & 2 tasks always pre-empt Stage 3 in waitQueue!
-        await Promise.all(
-          targetIds.map(async (rid) => {
-            if (abortCtrl.signal.aborted) return;
-            const [bStr, mKey] = rid.split(':') as [string, MissionKey];
-            const bandId = Number(bStr) as BandId;
-            const cfg = settingsSource[rid];
-            const plannedStage2 = cfg.autoSweep;
-            const plannedStage3 = hasUserBox && cfg.scope !== 'theoretical';
-            const prevSel = prevSelections.get(rid) ?? null;
-            const prevSnap = prevSnapshots.get(rid) ?? null;
             const resolvedReason: ChangeReason =
               overrideReason ??
-              pendingReasons[rid] ??
-              (prevMusicTypes.has(rid) && prevMusicTypes.get(rid) !== effectiveMusicType
+              pendingReasonsRef.current[rid] ??
+              (item.prevMusicType !== undefined && item.prevMusicType !== runMusicType
                 ? 'attribute'
                 : 'settings');
 
-            setResults((prev) => ({
-              ...prev,
-              [rid]: { ...(prev[rid]!), status: 'running', stageText: '1단계 탐색 중…' },
-            }));
+            const effBox =
+              cfg.scope === 'theoretical' ? buildTheoreticalBox(cat, targetServer) : runBox;
+            const justTiersForRule =
+              mKey === 'just'
+                ? getSteadyJustSnapTiers(cat, bandId, effBox.snaps, cfg)
+                : undefined;
+            const finalHash = computeSingleRuleHash({
+              catalog: cat,
+              server: targetServer,
+              engineVersion: mf.modelVersion,
+              bandId,
+              mission: mKey,
+              musicType: runMusicType,
+              settings: cfg,
+              box: runBox,
+            });
+            if (isCurrentRuleRun(rid, runEpoch, targetServer)) {
+              ruleActiveHashMapRef.current[rid] = finalHash;
+            }
+
+            updateResults((prev) =>
+              prev[rid] && isCurrentRuleRun(rid, runEpoch, targetServer)
+                ? { ...prev, [rid]: { ...prev[rid]!, status: 'running', stageText: '1단계 탐색 중…' } }
+                : prev
+            );
 
             let baseHitForStage2: EngineHit | null = null;
             let topHitForStage3: EngineHit | null = null;
             let paretoEntriesForStage3: SweepDeckEntry[] = [];
-            let justTiersForRule: JustSnapTierInfo[] | undefined = undefined;
+            let latestJustTiers = justTiersForRule;
             let resolvedSelForStage3: DeckSelection | null = null;
             let anchorBaseRefForStage3: { score: number; floor4: number } | undefined = undefined;
-            let finalHashForRule = '';
             let ruleComputedAt = 0;
             let stage2Failed = false;
-            try {
-              const effBox = cfg.scope === 'theoretical' ? buildTheoreticalBox(catalog, server) : box;
-              const bandMembers = effBox.members.filter(
-                (cm) => catalog.members[String(cm.cardId)]?.bandId === bandId
-              );
-              const justRes = resolveJustWindow(catalog, bandId, cfg, effBox.snaps);
-              justTiersForRule =
-                mKey === 'just'
-                  ? getSteadyJustSnapTiers(catalog, bandId, effBox.snaps, cfg)
-                  : undefined;
-              const justSnapTiersSig = justTiersForRule
-                ? justTiersForRule.map((t) => `${t.snapCount}:${t.percent}`).join(',')
-                : undefined;
-              const customOppSig =
-                cfg.mode === 'battle' && cfg.battleSource === 'custom'
-                  ? cfg.battleCustomOpponentIds.map((id) => box.teams.find((t) => t.id === id))
-                  : null;
-              const finalHash = computeRuleInputHash({
-                server,
-                releaseId: catalog.identity.releaseId,
-                engineVersion: mf.modelVersion,
-                bandId,
-                mission: mKey,
-                musicType: effectiveMusicType,
-                settings: cfg,
-                bandMembers,
-                snaps: effBox.snaps,
-                player: effBox.player,
-                resolvedJustMs: justRes.minimumMs,
-                justSnapTiersSig,
-                customOpponentSig: customOppSig,
-              });
-              finalHashForRule = finalHash;
 
+            // ===== STAGE 1 =====
+            try {
               const out = await arenaEnginePool.solveRule(
-                catalog,
+                cat,
                 {
                   ruleId: rid,
                   bandId,
                   mission: mKey,
-                  musicType: effectiveMusicType,
-                  regulationId: activeArena?.regulationIdsByBand[bandId] ?? null,
-                  server,
+                  musicType: runMusicType,
+                  regulationId: runArena?.regulationIdsByBand[bandId] ?? null,
+                  server: targetServer,
                   settings: cfg,
-                  box,
+                  box: runBox,
                 },
                 {
                   onStage: (stageText) => {
-                    setResults((prev) =>
-                      prev[rid] ? { ...prev, [rid]: { ...prev[rid]!, stageText } } : prev
+                    if (!isCurrentRuleRun(rid, runEpoch, targetServer) || ac.signal.aborted) return;
+                    updateResults((prev) =>
+                      prev[rid] && isCurrentRuleRun(rid, runEpoch, targetServer)
+                        ? { ...prev, [rid]: { ...prev[rid]!, stageText } }
+                        : prev
                     );
                   },
                   onPreview: (hits) => {
-                    setResults((prev) =>
-                      prev[rid]
+                    if (!isCurrentRuleRun(rid, runEpoch, targetServer) || ac.signal.aborted) return;
+                    updateResults((prev) =>
+                      prev[rid] && isCurrentRuleRun(rid, runEpoch, targetServer)
                         ? { ...prev, [rid]: { ...prev[rid]!, hits, stageText: '최적 증명 중…' } }
                         : prev
                     );
                   },
                 },
-                abortCtrl.signal
+                ac.signal
               );
 
-              const willRunStage2 = Boolean(plannedStage2 && out.hits[0]);
+              if (!isCurrentRuleRun(rid, runEpoch, targetServer) || ac.signal.aborted) return;
+
+              const willRunStage2 = Boolean(item.plannedStage2 && out.hits[0]);
               if (out.hits[0]) {
                 topHitForStage3 = out.hits[0];
-              } else if (plannedStage3) {
-                setBatchProgress((p) => ({ ...p, stage3Total: Math.max(0, p.stage3Total - 1) }));
+              } else {
+                tracker.plannedStage3 = false;
               }
               if (willRunStage2) {
                 baseHitForStage2 = out.hits[0];
-              } else if (plannedStage2) {
-                setBatchProgress((p) => ({ ...p, stage2Total: Math.max(0, p.stage2Total - 1) }));
+              } else {
+                tracker.plannedStage2 = false;
               }
+
+              const existingNow = resultsRef.current[rid];
+              const userChangedSelDuringStage1 =
+                (existingNow?.selectedDeckUpdatedAt ?? 0) > runStartedEpochMs;
+              const effectivePrevSel = userChangedSelDuringStage1
+                ? existingNow?.selectedDeck ?? null
+                : item.prevSel;
 
               // If the user adopted a non-base Pareto deck AND Stage 2 will run, defer selection
               // resolution & diff until Stage 2 finishes so there is zero flash or bogus #1 diff!
-              const deferSelectionToStage2 = Boolean(willRunStage2 && prevSel);
+              const deferSelectionToStage2 = Boolean(willRunStage2 && effectivePrevSel);
               const nextBaseSnap = extractDeckSnapshot(out.hits, out.battleRows, cfg.battleSort);
               const stage1Diff = deferSelectionToStage2
                 ? null
-                : computeDeckDiff(prevSnap, nextBaseSnap, resolvedReason);
+                : computeDeckDiff(item.prevSnap, nextBaseSnap, resolvedReason);
 
               const stage1Resolution =
-                !deferSelectionToStage2 && prevSel
+                !deferSelectionToStage2 && effectivePrevSel
                   ? {
                       status: 'fallback-base' as const,
                       note: '2단계 파레토 비활성 · 기준 1위 적용',
-                      previousDeckId: prevSel.deckId,
+                      previousDeckId: effectivePrevSel.deckId,
                       needsReview: true,
                       resolvedAt: Date.now(),
                     }
@@ -1636,17 +2040,19 @@ export default function App() {
 
               const stage1ComputedAt = Date.now();
               ruleComputedAt = stage1ComputedAt;
+              delete preRunBaselineRef.current[rid];
 
-              setResults((prev) => {
+              updateResults((prev) => {
+                if (!isCurrentRuleRun(rid, runEpoch, targetServer)) return prev;
                 const existing = prev[rid];
                 const finalResult: RuleResult = {
                   ruleId: rid,
                   bandId,
                   mission: mKey,
-                  musicType: effectiveMusicType,
+                  musicType: runMusicType,
                   inputHash: finalHash,
                   engineVersion: mf.modelVersion,
-                  releaseId: catalog.identity.releaseId,
+                  releaseId: cat.identity.releaseId,
                   status: 'done',
                   proven: out.proven,
                   stopReason: out.stopReason,
@@ -1654,7 +2060,7 @@ export default function App() {
                   hits: out.hits,
                   battleRows: out.battleRows,
                   appliedJustWindowMs: out.appliedJustWindowMs,
-                  justSnapTiers: justTiersForRule,
+                  justSnapTiers: latestJustTiers,
                   sweepStatus: willRunStage2 ? 'running' : 'idle',
                   sweepStageText: willRunStage2
                     ? deferSelectionToStage2
@@ -1667,7 +2073,7 @@ export default function App() {
                   growthStatus: 'idle',
                   growthStageText: undefined,
                   growthAnalysis: undefined,
-                  selectedDeck: deferSelectionToStage2 ? prevSel : null,
+                  selectedDeck: deferSelectionToStage2 ? effectivePrevSel : null,
                   selectedDeckUpdatedAt: existing?.selectedDeckUpdatedAt,
                   selectionResolution: deferSelectionToStage2
                     ? existing?.selectionResolution ?? null
@@ -1675,84 +2081,89 @@ export default function App() {
                   computedAt: stage1ComputedAt,
                   diff: deferSelectionToStage2 ? existing?.diff ?? null : stage1Diff,
                 };
-                const next = { ...prev, [rid]: finalResult };
-                resultsRef.current = next;
-                persistResults(server, next);
-                return next;
-              });
-              setPendingReasons((prev) => {
-                if (!prev[rid]) return prev;
-                const copy = { ...prev };
-                delete copy[rid];
-                return copy;
-              });
+                return { ...prev, [rid]: finalResult };
+              }, targetServer);
+              ghMutationSeqRef.current += 1;
+
+              if (ruleHashesRef.current[rid] === finalHash) {
+                setPendingReasons((prev) => {
+                  if (!prev[rid]) return prev;
+                  const copy = { ...prev };
+                  delete copy[rid];
+                  return copy;
+                });
+              }
+
+              tracker.stage1Done = true;
+              syncBatchProgressState();
             } catch (err) {
-              if (plannedStage2) {
-                setBatchProgress((p) => ({ ...p, stage2Total: Math.max(0, p.stage2Total - 1) }));
-              }
-              if (plannedStage3) {
-                setBatchProgress((p) => ({ ...p, stage3Total: Math.max(0, p.stage3Total - 1) }));
-              }
-              if ((err as Error)?.name === 'AbortError') {
-                setResults((prev) =>
-                  prev[rid]
-                    ? { ...prev, [rid]: { ...prev[rid]!, status: prev[rid]!.hits.length ? 'done' : 'idle', stageText: '중단됨' } }
-                    : prev
-                );
+              if (!isCurrentRuleRun(rid, runEpoch, targetServer)) return;
+              tracker.plannedStage2 = false;
+              tracker.plannedStage3 = false;
+              tracker.stage1Done = true;
+              if ((err as Error)?.name === 'AbortError' || ac.signal.aborted) {
                 return;
               }
-              setResults((prev) => ({
-                ...prev,
-                [rid]: {
-                  ...(prev[rid]!),
-                  status: 'error',
-                  stageText: undefined,
-                  sweepStatus: 'idle',
-                  error: err instanceof Error ? err.message : String(err),
-                },
-              }));
-            } finally {
-              stage1DoneCount++;
-              setBatchProgress((p) => ({
-                ...p,
-                stage1Done: stage1DoneCount,
-                elapsedMs: Math.round(performance.now() - p.startedAt),
-              }));
+              delete preRunBaselineRef.current[rid];
+              updateResults((prev) =>
+                prev[rid] && isCurrentRuleRun(rid, runEpoch, targetServer)
+                  ? {
+                      ...prev,
+                      [rid]: {
+                        ...prev[rid]!,
+                        status: 'error',
+                        stageText: undefined,
+                        sweepStatus: 'idle',
+                        error: err instanceof Error ? err.message : String(err),
+                      },
+                    }
+                  : prev
+              );
+              syncBatchProgressState();
+              return;
             }
 
-            // Immediately run Stage 2 for this rule without waiting for other rules' Stage 1!
-            if (baseHitForStage2 && !abortCtrl.signal.aborted) {
+            // ===== STAGE 2 =====
+            if (
+              baseHitForStage2 &&
+              !ac.signal.aborted &&
+              isCurrentRuleRun(rid, runEpoch, targetServer)
+            ) {
               try {
                 const sweepOut = await arenaEnginePool.solveRuleSweep(
-                  catalog,
+                  cat,
                   {
                     ruleId: rid,
                     bandId,
                     mission: mKey,
-                    musicType: effectiveMusicType,
-                    regulationId: activeArena?.regulationIdsByBand[bandId] ?? null,
-                    server,
+                    musicType: runMusicType,
+                    regulationId: runArena?.regulationIdsByBand[bandId] ?? null,
+                    server: targetServer,
                     settings: cfg,
-                    box,
+                    box: runBox,
                   },
                   baseHitForStage2,
                   {
-                    previousSelectedDeck: prevSel
+                    previousSelectedDeck: item.prevSel
                       ? {
-                          id: prevSel.deckId,
-                          members: prevSel.snapshot.members,
-                          snaps: prevSel.snapshot.snaps,
+                          id: item.prevSel.deckId,
+                          members: item.prevSel.snapshot.members,
+                          snaps: item.prevSel.snapshot.snaps,
                         }
                       : null,
                     onStage: (sweepStageText) => {
-                      setResults((prev) =>
-                        prev[rid] ? { ...prev, [rid]: { ...prev[rid]!, sweepStageText } } : prev
+                      if (!isCurrentRuleRun(rid, runEpoch, targetServer) || ac.signal.aborted) return;
+                      updateResults((prev) =>
+                        prev[rid] && isCurrentRuleRun(rid, runEpoch, targetServer)
+                          ? { ...prev, [rid]: { ...prev[rid]!, sweepStageText } }
+                          : prev
                       );
                     },
                     onPartial: (partial) => {
-                      setResults((prev) => {
+                      if (!isCurrentRuleRun(rid, runEpoch, targetServer) || ac.signal.aborted) return;
+                      updateResults((prev) => {
                         const cur = prev[rid];
-                        if (!cur) return prev;
+                        if (!cur || !isCurrentRuleRun(rid, runEpoch, targetServer)) return prev;
                         return {
                           ...prev,
                           [rid]: {
@@ -1767,11 +2178,13 @@ export default function App() {
                       });
                     },
                   },
-                  abortCtrl.signal
+                  ac.signal
                 );
 
+                if (!isCurrentRuleRun(rid, runEpoch, targetServer) || ac.signal.aborted) return;
+
                 paretoEntriesForStage3 = sweepOut.sweepEntries.filter((e) => e.pareto);
-                if (sweepOut.justSnapTiers?.length) justTiersForRule = sweepOut.justSnapTiers;
+                if (sweepOut.justSnapTiers?.length) latestJustTiers = sweepOut.justSnapTiers;
                 const refBaseEntry =
                   sweepOut.sweepEntries.find((e) => e.kind === 'zero-base') ??
                   sweepOut.sweepEntries.find((e) => e.kind === 'base');
@@ -1785,10 +2198,10 @@ export default function App() {
                 const userChangedDuringRun =
                   (resultsRef.current[rid]?.selectedDeckUpdatedAt ?? 0) > runStartedEpochMs;
                 const resolvedStage2 =
-                  prevSel && !userChangedDuringRun
+                  item.prevSel && !userChangedDuringRun
                     ? resolveSelectionAfterSweep({
                         mission: mKey,
-                        previousSelection: prevSel,
+                        previousSelection: item.prevSel,
                         sweepEntries: sweepOut.sweepEntries,
                         previousDeckEval: sweepOut.previousDeckEval,
                       })
@@ -1799,9 +2212,9 @@ export default function App() {
                 const stage2ComputedAt = Date.now();
                 ruleComputedAt = stage2ComputedAt;
 
-                setResults((prev) => {
+                updateResults((prev) => {
                   const cur = prev[rid];
-                  if (!cur) return prev;
+                  if (!cur || !isCurrentRuleRun(rid, runEpoch, targetServer)) return prev;
 
                   let nextSelectedDeck = cur.selectedDeck ?? null;
                   let nextSelectionResolution = cur.selectionResolution ?? null;
@@ -1823,11 +2236,11 @@ export default function App() {
                             power: resolvedStage2.activeEntry.power,
                           }
                         : extractDeckSnapshot(cur.hits, cur.battleRows, cfg.battleSort);
-                      nextDiff = computeDeckDiff(prevSnap, nextActiveSnap, resolvedReason);
+                      nextDiff = computeDeckDiff(item.prevSnap, nextActiveSnap, resolvedReason);
                     }
                   }
 
-                  const next = {
+                  return {
                     ...prev,
                     [rid]: {
                       ...cur,
@@ -1845,37 +2258,37 @@ export default function App() {
                       computedAt: stage2ComputedAt,
                     },
                   };
-                  resultsRef.current = next;
-                  persistResults(server, next);
-                  return next;
-                });
+                }, targetServer);
+                ghMutationSeqRef.current += 1;
+
+                tracker.stage2Done = true;
+                syncBatchProgressState();
               } catch (err) {
                 stage2Failed = true;
-                if ((err as Error)?.name === 'AbortError') {
-                  setResults((prev) =>
-                    prev[rid]
-                      ? { ...prev, [rid]: { ...prev[rid]!, sweepStatus: 'idle', sweepStageText: undefined } }
-                      : prev
-                  );
+                if (!isCurrentRuleRun(rid, runEpoch, targetServer)) return;
+                tracker.stage2Done = true;
+                tracker.plannedStage3 = false;
+                if ((err as Error)?.name === 'AbortError' || ac.signal.aborted) {
                   return;
                 }
-                setResults((prev) =>
-                  prev[rid]
+                updateResults((prev) =>
+                  prev[rid] && isCurrentRuleRun(rid, runEpoch, targetServer)
                     ? { ...prev, [rid]: { ...prev[rid]!, sweepStatus: 'error', sweepStageText: undefined } }
                     : prev
                 );
-              } finally {
-                stage2DoneCount++;
-                setBatchProgress((p) => ({
-                  ...p,
-                  stage2Done: stage2DoneCount,
-                  elapsedMs: Math.round(performance.now() - p.startedAt),
-                }));
+                syncBatchProgressState();
+                return;
               }
             }
 
-            // Immediately queue Stage 3 for this rule at LOW priority (200+) once its own Stage 2 finishes!
-            if (plannedStage3 && topHitForStage3 && !stage2Failed && !abortCtrl.signal.aborted) {
+            // ===== STAGE 3 (LOW PRIORITY 200+) =====
+            if (
+              tracker.plannedStage3 &&
+              topHitForStage3 &&
+              !stage2Failed &&
+              !ac.signal.aborted &&
+              isCurrentRuleRun(rid, runEpoch, targetServer)
+            ) {
               const activeEntryForStage3 = resolvedSelForStage3
                 ? paretoEntriesForStage3.find((e) => e.id === resolvedSelForStage3!.deckId)
                 : paretoEntriesForStage3.find((e) => e.kind === 'base');
@@ -1884,7 +2297,7 @@ export default function App() {
                   ? activeEntryForStage3?.justSnapCount ??
                     resolvedSelForStage3?.intent.justSnapCount ??
                     resolvedSelForStage3?.snapshot.justSnapCount ??
-                    justTiersForRule?.[0]?.snapCount
+                    latestJustTiers?.[0]?.snapCount
                   : undefined;
 
               const stage3ParetoInput: SweepDeckEntry[] =
@@ -1913,12 +2326,14 @@ export default function App() {
                       },
                     ];
 
-              const stage3Slot = beginStage3Slot(rid, targetJustSnapCount, abortCtrl.signal);
+              const stage3Slot = beginStage3Slot(rid, targetJustSnapCount, ac.signal);
               const stage3BoxSeq = boxMutationSeqRef.current;
-              const stage3CacheKey = `${server}|${rid}|${ruleComputedAt}|${finalHashForRule}|b${stage3BoxSeq}|${targetJustSnapCount ?? 'single'}`;
+              const stage3CacheKey = `${targetServer}|${rid}|${ruleComputedAt}|${finalHash}|b${stage3BoxSeq}|${targetJustSnapCount ?? 'single'}`;
 
-              setResults((prev) =>
-                prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
+              updateResults((prev) =>
+                prev[rid] &&
+                stage3EpochMapRef.current[rid] === stage3Slot.epoch &&
+                isCurrentRuleRun(rid, runEpoch, targetServer)
                   ? {
                       ...prev,
                       [rid]: {
@@ -1935,23 +2350,23 @@ export default function App() {
 
               try {
                 const growthAnalysis = await arenaEnginePool.solveRuleGrowth(
-                  catalog,
+                  cat,
                   {
                     ruleId: rid,
                     bandId,
                     mission: mKey,
-                    musicType: effectiveMusicType,
-                    regulationId: activeArena?.regulationIdsByBand[bandId] ?? null,
-                    server,
+                    musicType: runMusicType,
+                    regulationId: runArena?.regulationIdsByBand[bandId] ?? null,
+                    server: targetServer,
                     settings: cfg,
-                    box,
+                    box: runBox,
                   },
                   stage3ParetoInput,
                   {
                     onStage: (growthStageText) => {
                       if (
                         stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
-                        serverRef.current !== server
+                        !isCurrentRuleRun(rid, runEpoch, targetServer)
                       ) {
                         return;
                       }
@@ -1959,7 +2374,7 @@ export default function App() {
                         targetJustSnapCount !== undefined
                           ? `${targetJustSnapCount}장 · ${growthStageText}`
                           : growthStageText;
-                      setResults((prev) =>
+                      updateResults((prev) =>
                         prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
                           ? { ...prev, [rid]: { ...prev[rid]!, growthStageText: formatted } }
                           : prev
@@ -1976,7 +2391,7 @@ export default function App() {
 
                 if (
                   stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
-                  serverRef.current !== server
+                  !isCurrentRuleRun(rid, runEpoch, targetServer)
                 ) {
                   return;
                 }
@@ -1984,10 +2399,16 @@ export default function App() {
                 stage3CacheRef.current.set(stage3CacheKey, growthAnalysis);
                 delete autoHealAttemptedRef.current[rid];
 
-                setResults((prev) => {
+                updateResults((prev) => {
                   const cur = prev[rid];
-                  if (!cur || stage3EpochMapRef.current[rid] !== stage3Slot.epoch) return prev;
-                  const next = {
+                  if (
+                    !cur ||
+                    stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
+                    !isCurrentRuleRun(rid, runEpoch, targetServer)
+                  ) {
+                    return prev;
+                  }
+                  return {
                     ...prev,
                     [rid]: {
                       ...cur,
@@ -1996,20 +2417,18 @@ export default function App() {
                       growthAnalysis,
                     },
                   };
-                  resultsRef.current = next;
-                  persistResults(server, next);
-                  return next;
-                });
+                }, targetServer);
+                ghMutationSeqRef.current += 1;
               } catch (err) {
                 if (
                   stage3EpochMapRef.current[rid] !== stage3Slot.epoch ||
-                  serverRef.current !== server
+                  !isCurrentRuleRun(rid, runEpoch, targetServer)
                 ) {
-                  // Superseded by a newer Stage 3 run (e.g. user adopted a different JUST snap layer)
+                  // Superseded by a newer Stage 3 run or rule restart
                   return;
                 }
-                if ((err as Error)?.name === 'AbortError') {
-                  setResults((prev) =>
+                if ((err as Error)?.name === 'AbortError' || stage3Slot.ac.signal.aborted) {
+                  updateResults((prev) =>
                     prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
                       ? {
                           ...prev,
@@ -2023,7 +2442,7 @@ export default function App() {
                   );
                   return;
                 }
-                setResults((prev) =>
+                updateResults((prev) =>
                   prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
                     ? {
                         ...prev,
@@ -2037,31 +2456,36 @@ export default function App() {
                 );
               } finally {
                 stage3Slot.cleanup();
-                stage3DoneCount++;
-                setBatchProgress((p) => ({
-                  ...p,
-                  stage3Done: stage3DoneCount,
-                  elapsedMs: Math.round(performance.now() - p.startedAt),
-                }));
+                if (isCurrentRuleRun(rid, runEpoch, targetServer)) {
+                  tracker.stage3Done = true;
+                  syncBatchProgressState();
+                }
               }
-            } else if (plannedStage3 && stage2Failed) {
-              setBatchProgress((p) => ({ ...p, stage3Total: Math.max(0, p.stage3Total - 1) }));
             }
-          })
-        );
-      } finally {
-        window.clearInterval(timer);
-        setBatchRunning(false);
-        if (batchAbortRef.current === abortCtrl) batchAbortRef.current = null;
-        if (!abortCtrl.signal.aborted) {
-          ghMutationSeqRef.current += 1;
-          scheduleGhPush(600);
-        } else if (ghMutationSeqRef.current > ghPushedSeqRef.current) {
-          scheduleGhPush(1500);
-        }
-      }
+          } finally {
+            if (isCurrentRuleRun(rid, runEpoch, targetServer)) {
+              if (ruleAbortMapRef.current[rid] === ac) {
+                delete ruleAbortMapRef.current[rid];
+              }
+              delete ruleActiveHashMapRef.current[rid];
+              delete preRunBaselineRef.current[rid];
+              tracker.active = false;
+              const stillRunning = syncBatchProgressState();
+              if (!stillRunning && ghMutationSeqRef.current > ghPushedSeqRef.current) {
+                scheduleGhPush(600);
+              }
+            }
+          }
+        })
+      );
     },
-    [catalog, box, hasUserBox, manifest, ruleSettings, results, effectiveMusicType, activeArena, server, pendingReasons, beginStage3Slot, persistResults, scheduleGhPush, workerSetting]
+    [
+      beginStage3Slot,
+      isCurrentRuleRun,
+      scheduleGhPush,
+      syncBatchProgressState,
+      updateResults,
+    ]
   );
 
   // Run Stage 3 on a single already-solved rule (automatically on JUST snap-layer switch, auto-heal, or manual refresh)
@@ -2079,6 +2503,7 @@ export default function App() {
       if (
         !curRes ||
         curRes.status !== 'done' ||
+        curRes.sweepStatus === 'running' ||
         !curRes.hits?.[0] ||
         !cfg ||
         cfg.scope === 'theoretical'
@@ -2241,7 +2666,7 @@ export default function App() {
                 targetJustSnapCount !== undefined
                   ? `${targetJustSnapCount}장 · ${growthStageText}`
                   : growthStageText;
-              setResults((prev) =>
+              updateResults((prev) =>
                 prev[rid] && stage3EpochMapRef.current[rid] === stage3Slot.epoch
                   ? { ...prev, [rid]: { ...prev[rid]!, growthStageText: formatted } }
                   : prev
@@ -2292,10 +2717,10 @@ export default function App() {
         if (!isAbort) {
           console.warn('[runStage3ForRule] failed:', err);
         }
-        setResults((prev) => {
+        updateResults((prev) => {
           const latest = prev[rid];
           if (!latest || stage3EpochMapRef.current[rid] !== stage3Slot.epoch) return prev;
-          const next = {
+          return {
             ...prev,
             [rid]: {
               ...latest,
@@ -2307,14 +2732,12 @@ export default function App() {
               growthStageText: undefined,
             },
           };
-          resultsRef.current = next;
-          return next;
         });
       } finally {
         stage3Slot.cleanup();
       }
     },
-    [activeArena, beginStage3Slot, persistResults, scheduleGhPush]
+    [activeArena, beginStage3Slot, persistResults, scheduleGhPush, updateResults]
   );
 
   // Auto-run Stage 3 whenever a completed layered JUST rule's Stage 3 analysis is missing or mismatched
@@ -2354,11 +2777,24 @@ export default function App() {
     }
   }, [catalog, box, hasUserBox, batchRunning, results, ruleSettings, runStage3ForRule]);
 
-  const handleStopBatch = () => {
-    batchAbortRef.current?.abort();
-    abortAllStage3(false);
+  const handleStopRule = useCallback(
+    (rid: RuleId) => {
+      cancelRuleRuns([rid], { restoreUi: true });
+    },
+    [cancelRuleRuns]
+  );
+
+  const handleStopBatch = useCallback(() => {
+    const activeIds = [
+      ...new Set<RuleId>([
+        ...(Object.keys(ruleAbortMapRef.current) as RuleId[]),
+        ...(Object.keys(stage3AbortMapRef.current) as RuleId[]),
+        ...sessionRulesRef.current.keys(),
+      ]),
+    ];
+    cancelRuleRuns(activeIds, { restoreUi: true });
     arenaEnginePool.cancelAll();
-  };
+  }, [cancelRuleRuns]);
 
   const handleSaveRuleSettings = (bandId: BandId, mission: MissionKey, nextCfg: RuleSettings, runNow: boolean) => {
     const rid = makeRuleId(bandId, mission);
@@ -2768,7 +3204,7 @@ export default function App() {
                 <select
                   className="select"
                   style={{ width: 'auto', padding: '5px 10px', fontSize: 12 }}
-                  disabled={batchRunning}
+                  disabled={hasAnyWorkerActivity}
                   value={workerSetting === null ? 'auto' : String(workerSetting)}
                   onChange={(e) => {
                     const val = e.target.value === 'auto' ? null : Number(e.target.value);
@@ -2801,11 +3237,31 @@ export default function App() {
                 )}
 
                 {batchRunning ? (
-                  <button className="btn btn--danger btn--sm" onClick={handleStopBatch}>
-                    <Square size={13} /> 계산 중단
-                  </button>
+                  <>
+                    {actionableDirtyRuleIds.length > 0 && (
+                      <button
+                        className="btn btn--amber btn--sm"
+                        onClick={() => runRules(actionableDirtyRuleIds)}
+                        title="현재 실행 중인 최신 규칙은 유지하고, 변경되었거나 대기 중인 규칙만 큐에 추가/재시작"
+                      >
+                        <Zap size={14} /> 변경 규칙 추가 ({actionableDirtyRuleIds.length})
+                      </button>
+                    )}
+                    <button className="btn btn--danger btn--sm" onClick={handleStopBatch}>
+                      <Square size={13} /> 전체 계산 중단
+                    </button>
+                  </>
                 ) : (
                   <>
+                    {hasAnyWorkerActivity && (
+                      <button
+                        className="btn btn--danger btn--sm"
+                        onClick={handleStopBatch}
+                        title="진행 중인 3단계 잠재력 분석 중단"
+                      >
+                        <Square size={13} /> 3단계 중단
+                      </button>
+                    )}
                     {dirtyRuleIds.length > 0 && dirtyRuleIds.length < 15 && (
                       <button
                         className="btn btn--amber btn--sm"
@@ -2844,7 +3300,7 @@ export default function App() {
                         {batchProgress.stage3Total > 0
                           ? ` · 3단계 잠재력 ${batchProgress.stage3Done}/${batchProgress.stage3Total}`
                           : ''}{' '}
-                        완료 (병렬 {arenaEnginePool.workerCount}워커 파이프라인 가동 중)
+                        완료 (실행 중 {batchProgress.activeCount}규칙 · 병렬 {arenaEnginePool.workerCount}워커 파이프라인)
                       </span>
                       <span>경과 {(batchProgress.elapsedMs / 1000).toFixed(1)}s</span>
                     </div>
@@ -2903,6 +3359,7 @@ export default function App() {
                       const isDirty = dirtyRuleIds.includes(rid);
                       const isRunning = res?.status === 'running' || res?.status === 'queued';
                       const isSweeping = res?.sweepStatus === 'running';
+                      const isRuleActive = isRunning || isSweeping || res?.growthStatus === 'running';
                       const paretoAll = (res?.sweepEntries ?? []).filter((e) => e.pareto);
                       const zeroBaseEntry =
                         res?.sweepEntries?.find((e) => e.kind === 'zero-base') ?? null;
@@ -3148,14 +3605,37 @@ export default function App() {
                               >
                                 <Settings2 size={14} />
                               </button>
-                              <button
-                                className="btn btn--icon btn--xs"
-                                title="이 규칙만 재계산"
-                                disabled={batchRunning}
-                                onClick={() => runRules([rid])}
-                              >
-                                <Play size={13} />
-                              </button>
+                              {isRuleActive ? (
+                                <>
+                                  <button
+                                    className="btn btn--icon btn--xs"
+                                    style={{ color: '#fda4af' }}
+                                    title="이 규칙 계산만 중단 (다른 규칙 유지)"
+                                    onClick={() => handleStopRule(rid)}
+                                  >
+                                    <Square size={11} />
+                                  </button>
+                                  <button
+                                    className="btn btn--icon btn--xs"
+                                    title="이 규칙 기존 계산 취소 후 1단계부터 다시 계산 (다른 규칙 유지)"
+                                    onClick={() => runRules([rid])}
+                                  >
+                                    <RotateCcw size={12} />
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  className="btn btn--icon btn--xs"
+                                  title={
+                                    batchRunning
+                                      ? '진행 중인 계산을 유지하고 이 규칙을 대기열에 추가'
+                                      : '이 규칙만 재계산'
+                                  }
+                                  onClick={() => runRules([rid])}
+                                >
+                                  <Play size={13} />
+                                </button>
+                              )}
                             </div>
                           </div>
 
@@ -3420,21 +3900,33 @@ export default function App() {
       </footer>
 
       {/* Per-Rule Settings Modal */}
-      {catalog && box && editingRule && (
-        <RuleSettingsModal
-          catalog={catalog}
-          server={server}
-          bandId={editingRule.bandId}
-          mission={editingRule.mission}
-          settings={ruleSettings[makeRuleId(editingRule.bandId, editingRule.mission)]}
-          box={box}
-          onSave={(nextCfg, runNow) =>
-            handleSaveRuleSettings(editingRule.bandId, editingRule.mission, nextCfg, runNow)
-          }
-          onCopyToSameMission={(nextCfg) => handleCopySettingsToMission(editingRule.mission, nextCfg)}
-          onClose={() => setEditingRule(null)}
-        />
-      )}
+      {catalog && box && editingRule && (() => {
+        const editRid = makeRuleId(editingRule.bandId, editingRule.mission);
+        const editRes = results[editRid];
+        const editIsRunning = Boolean(
+          editRes &&
+            (editRes.status === 'running' ||
+              editRes.status === 'queued' ||
+              editRes.sweepStatus === 'running' ||
+              editRes.growthStatus === 'running')
+        );
+        return (
+          <RuleSettingsModal
+            catalog={catalog}
+            server={server}
+            bandId={editingRule.bandId}
+            mission={editingRule.mission}
+            settings={ruleSettings[editRid]}
+            box={box}
+            isRuleRunning={editIsRunning}
+            onSave={(nextCfg, runNow) =>
+              handleSaveRuleSettings(editingRule.bandId, editingRule.mission, nextCfg, runNow)
+            }
+            onCopyToSameMission={(nextCfg) => handleCopySettingsToMission(editingRule.mission, nextCfg)}
+            onClose={() => setEditingRule(null)}
+          />
+        );
+      })()}
 
       {/* Rule Detail + Deck Diff Modal */}
       {catalog && box && detailRuleId && results[detailRuleId] && (
@@ -3459,6 +3951,7 @@ export default function App() {
             setDetailRuleId(null);
             setEditingRule({ bandId: r.bandId, mission: r.mission });
           }}
+          onStopRule={() => handleStopRule(detailRuleId)}
           onRecalculate={() => {
             const rid = detailRuleId;
             setDetailRuleId(null);

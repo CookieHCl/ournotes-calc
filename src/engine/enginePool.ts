@@ -74,6 +74,7 @@ interface WorkerSlot {
   index: number;
   worker: Worker;
   busy: boolean;
+  disposed: boolean;
   lastBand: BandId | null;
   activeJobId: number | null;
 }
@@ -83,6 +84,26 @@ interface WaitEntry {
   preferredBand: BandId | null;
   seq: number;
   resolve: (slot: WorkerSlot) => void;
+  reject: (err: Error) => void;
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new DOMException('Cancelled', 'AbortError'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Cancelled', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
 }
 
 export function getHardwareThreads(): number {
@@ -143,14 +164,20 @@ export class ArenaEnginePool {
   private wasmModule: WebAssembly.Module | null = null;
   private encodedCatalog: Uint8Array | null = null;
   private catalogReleaseKey = '';
+  private catalogBaseKey = '';
   private chartCache = new Map<string, { song: SongRef; bytes: Uint8Array; noteCount: number }>();
   private chartInFlight = new Map<string, Promise<{ song: SongRef; bytes: Uint8Array; noteCount: number }>>();
   private waitQueue: WaitEntry[] = [];
   private nextWaitSeq = 1;
   private initPromise: Promise<EngineManifest> | null = null;
   private initManifestWasm = '';
+  private initGen = 0;
   private desiredWorkers: number | null = null;
   public workerCount = 0;
+
+  hasActiveTasks(): boolean {
+    return this.pending.size > 0 || this.waitQueue.length > 0 || this.workers.some((s) => s.busy);
+  }
 
   setDesiredWorkers(count: number | null) {
     const normalized =
@@ -170,13 +197,24 @@ export class ArenaEnginePool {
     knownManifest?: EngineManifest | null
   ): Promise<EngineManifest> {
     const targetWorkers = this.getResolvedWorkerCount();
-    const key = `${catalog.identity.server}:${catalog.identity.releaseId}:${catalog.identity.sourceId}:w${targetWorkers}`;
+    const baseKey = `${catalog.identity.server}:${catalog.identity.releaseId}:${catalog.identity.sourceId}`;
+    const key = `${baseKey}:w${targetWorkers}`;
     const wasmMatches = !knownManifest || this.manifest?.wasmFilename === knownManifest.wasmFilename;
     if (
       this.manifest &&
       this.workers.length === targetWorkers &&
       this.catalogReleaseKey === key &&
       wasmMatches
+    ) {
+      return this.manifest;
+    }
+    // Never tear down live workers mid-flight for the same catalog when concurrent tasks are active
+    if (
+      this.manifest &&
+      this.workers.length > 0 &&
+      this.catalogBaseKey === baseKey &&
+      wasmMatches &&
+      this.hasActiveTasks()
     ) {
       return this.manifest;
     }
@@ -187,13 +225,16 @@ export class ArenaEnginePool {
     ) {
       return this.initPromise;
     }
+    const gen = ++this.initGen;
     this.catalogReleaseKey = key;
+    this.catalogBaseKey = baseKey;
     this.initManifestWasm = knownManifest?.wasmFilename ?? '';
     const runKey = key;
-    this.initPromise = this._init(catalog, targetWorkers, onProgress, knownManifest).catch((err) => {
-      if (this.catalogReleaseKey === runKey) {
+    this.initPromise = this._init(catalog, targetWorkers, gen, onProgress, knownManifest).catch((err) => {
+      if (this.initGen === gen && this.catalogReleaseKey === runKey) {
         this.initPromise = null;
         this.catalogReleaseKey = '';
+        this.catalogBaseKey = '';
         this.initManifestWasm = '';
       }
       throw err;
@@ -204,6 +245,7 @@ export class ArenaEnginePool {
   private async _init(
     catalog: HaneokaCatalog,
     targetWorkers: number,
+    gen: number,
     onProgress?: (msg: string) => void,
     knownManifest?: EngineManifest | null
   ): Promise<EngineManifest> {
@@ -212,12 +254,15 @@ export class ArenaEnginePool {
       onProgress?.('Haneoka 최신 엔진 확인 중…');
       manifest = await discoverLatestEngine();
     }
+    if (this.initGen !== gen) throw new DOMException('Cancelled', 'AbortError');
 
     if (!this.wasmModule || this.manifest?.wasmFilename !== manifest.wasmFilename) {
       onProgress?.(`엔진 바이너리 로드 중 (${manifest.modelVersion})…`);
       const bytes = await fetchWasmBytes(manifest);
+      if (this.initGen !== gen) throw new DOMException('Cancelled', 'AbortError');
       this.wasmModule = await WebAssembly.compile(bytes);
     }
+    if (this.initGen !== gen) throw new DOMException('Cancelled', 'AbortError');
     this.manifest = manifest;
     this.encodedCatalog = encodeCatalogForWasm(catalog);
 
@@ -233,7 +278,14 @@ export class ArenaEnginePool {
         type: 'module',
         name: `haneoka-w${i}`,
       });
-      const slot: WorkerSlot = { index: i, worker, busy: true, lastBand: null, activeJobId: null };
+      const slot: WorkerSlot = {
+        index: i,
+        worker,
+        busy: true,
+        disposed: false,
+        lastBand: null,
+        activeJobId: null,
+      };
       worker.onmessage = (ev: MessageEvent) => {
         const m = ev.data;
         const p = this.pending.get(m.id);
@@ -245,6 +297,7 @@ export class ArenaEnginePool {
         this.pending.delete(m.id);
         slot.activeJobId = null;
         if (m.ok) p.resolve(m);
+        else if (m.cancelled) p.reject(new DOMException('Cancelled', 'AbortError'));
         else p.reject(new Error(m.error || 'worker-error'));
       };
       worker.onerror = (ev) => {
@@ -269,23 +322,31 @@ export class ArenaEnginePool {
           wasmModule: this.wasmModule,
           encodedCatalog: this.encodedCatalog,
         });
-        slot.busy = false;
+        if (!slot.disposed) slot.busy = false;
       })
     );
 
+    if (this.initGen !== gen) throw new DOMException('Cancelled', 'AbortError');
     return manifest;
   }
 
   private disposeWorkers() {
     for (const s of this.workers) {
+      s.disposed = true;
+      s.busy = false;
       s.worker.terminate();
     }
     this.workers = [];
-    for (const p of this.pending.values()) {
+    const pendingList = [...this.pending.values()];
+    this.pending.clear();
+    for (const p of pendingList) {
       p.reject(new DOMException('Cancelled', 'AbortError'));
     }
-    this.pending.clear();
+    const waiters = this.waitQueue;
     this.waitQueue = [];
+    for (const w of waiters) {
+      w.reject(new DOMException('Cancelled', 'AbortError'));
+    }
   }
 
   cancelAll() {
@@ -303,12 +364,12 @@ export class ArenaEnginePool {
   ): Promise<WorkerSlot> {
     if (signal?.aborted) return Promise.reject(new DOMException('Cancelled', 'AbortError'));
     // Prefer an idle worker that already warmed charts for this band
-    const idlePreferred = this.workers.find((s) => !s.busy && s.lastBand === preferredBand);
+    const idlePreferred = this.workers.find((s) => !s.disposed && !s.busy && s.lastBand === preferredBand);
     if (idlePreferred) {
       idlePreferred.busy = true;
       return Promise.resolve(idlePreferred);
     }
-    const idleAny = this.workers.find((s) => !s.busy);
+    const idleAny = this.workers.find((s) => !s.disposed && !s.busy);
     if (idleAny) {
       idleAny.busy = true;
       return Promise.resolve(idleAny);
@@ -322,6 +383,10 @@ export class ArenaEnginePool {
           signal?.removeEventListener('abort', onAbort);
           resolve(slot);
         },
+        reject: (err) => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(err);
+        },
       };
       const onAbort = () => {
         const idx = this.waitQueue.indexOf(entry);
@@ -334,6 +399,10 @@ export class ArenaEnginePool {
   }
 
   private releaseSlot(slot: WorkerSlot, band: BandId | null) {
+    if (slot.disposed || !this.workers.includes(slot)) {
+      slot.busy = false;
+      return;
+    }
     slot.lastBand = band;
     if (this.waitQueue.length === 0) {
       slot.busy = false;
@@ -369,19 +438,33 @@ export class ArenaEnginePool {
     slot.activeJobId = id;
     return new Promise((resolve, reject) => {
       const onAbort = () => {
-        slot.worker.postMessage({ op: 'cancel', jobId: id });
+        if (!slot.disposed) {
+          slot.worker.postMessage({ op: 'cancel', jobId: id });
+        }
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       this.pending.set(id, {
         resolve: (val) => {
           signal?.removeEventListener('abort', onAbort);
-          resolve(val as Record<string, unknown>);
+          if (signal?.aborted) {
+            reject(new DOMException('Cancelled', 'AbortError'));
+          } else {
+            resolve(val as Record<string, unknown>);
+          }
         },
         reject: (err) => {
           signal?.removeEventListener('abort', onAbort);
-          reject(err);
+          if (signal?.aborted) {
+            reject(new DOMException('Cancelled', 'AbortError'));
+          } else {
+            reject(err);
+          }
         },
-        onSnapshot,
+        onSnapshot: onSnapshot
+          ? (hits) => {
+              if (!signal?.aborted) onSnapshot(hits);
+            }
+          : undefined,
       });
       slot.worker.postMessage({ ...msg, id });
     });
@@ -410,8 +493,10 @@ export class ArenaEnginePool {
           }
           let inflight = this.chartInFlight.get(key);
           if (!inflight) {
+            // Do not bind a single caller's AbortSignal to the shared band chart fetch:
+            // aborting one rule must never poison another concurrent rule loading the same band.
             inflight = (async () => {
-              const raw = await fetchChartJson(catalog, song, signal);
+              const raw = await fetchChartJson(catalog, song);
               const encoded = encodeChartEntry(song, raw);
               const notes = (raw as { score?: { notes?: unknown[] } })?.score?.notes;
               const entry = {
@@ -428,10 +513,11 @@ export class ArenaEnginePool {
             });
             this.chartInFlight.set(key, inflight);
           }
-          out[i] = await inflight;
+          out[i] = await awaitWithAbort(inflight, signal);
         }
       })
     );
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     return out;
   }
 

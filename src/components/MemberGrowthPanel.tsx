@@ -261,7 +261,10 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
   }, [appliedCount, growthAnalysis, activeDeckId, mainUnmaxed]);
 
   const canEvaluate =
-    hasUserBox && settings.scope !== 'theoretical' && activeMembers.length === 5;
+    hasUserBox &&
+    settings.scope !== 'theoretical' &&
+    result.status === 'done' &&
+    activeMembers.length === 5;
 
   useEffect(() => {
     if (!canEvaluate || mainUnmaxed.length === 0 || cachedMainImpact) {
@@ -689,6 +692,7 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
     ? externalPotentialList
     : externalPotentialList.slice(0, 5);
 
+  const stage2Running = result.sweepStatus === 'running';
   const stage3Running = result.growthStatus === 'running';
   const stage3Done = result.growthStatus === 'done' && Boolean(growthAnalysis);
   const rankCutoffs = useMemo(() => resolveRuleRankCutoffs(result), [result]);
@@ -988,10 +992,18 @@ export const MemberGrowthPanel: React.FC<MemberGrowthPanelProps> = ({
                   <button
                     type="button"
                     className={`btn btn--xs ${stage3Done ? '' : 'btn--primary'}`}
+                    disabled={result.status !== 'done' || stage2Running}
+                    title={
+                      stage2Running
+                        ? '2단계 파레토 탐색 완료 후 3단계 분석이 자동 시작됩니다'
+                        : undefined
+                    }
                     onClick={() => onRunStage3(targetSnapCount)}
                   >
                     <RefreshCw size={11} />{' '}
-                    {stage3Done
+                    {stage2Running
+                      ? '2단계 완료 대기 중'
+                      : stage3Done
                       ? targetSnapCount !== undefined
                         ? `${targetSnapCount}장 3단계 재분석`
                         : '3단계 재분석'

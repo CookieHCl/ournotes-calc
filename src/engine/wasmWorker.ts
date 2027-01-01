@@ -32,6 +32,7 @@ let useJspi = false;
 let nextYieldAt = 0;
 let activeJobId = 0;
 let activeCancelled = false;
+const cancelledJobIds = new Set<number>();
 let onProgress: ((payload: Record<string, unknown>) => void) | null = null;
 
 const mc = new MessageChannel();
@@ -194,6 +195,9 @@ let queue = Promise.resolve();
 self.onmessage = (ev: MessageEvent) => {
   const msg = ev.data;
   if (msg.op === 'cancel') {
+    if (typeof msg.jobId === 'number') {
+      cancelledJobIds.add(msg.jobId);
+    }
     if (!msg.jobId || msg.jobId === activeJobId) {
       activeCancelled = true;
       if (useJspi) wasm?.haneoka_cancel?.();
@@ -210,6 +214,7 @@ self.onmessage = (ev: MessageEvent) => {
         wasm = null;
         handle = 0;
         cachedCharts = [];
+        cancelledJobIds.clear();
         await instantiateIfNeeded();
         const wExports = wasm as WasmExports | null;
         self.postMessage({
@@ -222,7 +227,17 @@ self.onmessage = (ev: MessageEvent) => {
         return;
       }
 
+      if (cancelledJobIds.delete(msg.id)) {
+        self.postMessage({ id: msg.id, ok: false, cancelled: true, error: 'Cancelled' });
+        return;
+      }
+
       await instantiateIfNeeded();
+      if (cancelledJobIds.delete(msg.id)) {
+        self.postMessage({ id: msg.id, ok: false, cancelled: true, error: 'Cancelled' });
+        return;
+      }
+
       activeJobId = msg.id;
       activeCancelled = false;
 
@@ -232,6 +247,7 @@ self.onmessage = (ev: MessageEvent) => {
       if (msg.op === 'run') {
         let lastSent = 0;
         onProgress = (u) => {
+          if (activeCancelled) return;
           const hits = (u.completedSong as { hits?: unknown[] } | undefined)?.hits ?? (u.hits as unknown[] | undefined);
           if (hits && hits.length) {
             const now = performance.now();
@@ -251,11 +267,16 @@ self.onmessage = (ev: MessageEvent) => {
             exportScores: true,
           };
           const res = await callWasmJson(buildPayloadWithCharts(envelope, needed), true, true);
-          self.postMessage({ id: msg.id, ok: true, elapsedMs: performance.now() - t0, res });
+          if (activeCancelled) {
+            self.postMessage({ id: msg.id, ok: false, cancelled: true, error: 'Cancelled' });
+          } else {
+            self.postMessage({ id: msg.id, ok: true, elapsedMs: performance.now() - t0, res });
+          }
         } finally {
           onProgress = null;
           activeJobId = 0;
           activeCancelled = false;
+          cancelledJobIds.delete(msg.id);
         }
       } else if (msg.op === 'arenaCandidates') {
         const envelope = {
@@ -265,7 +286,14 @@ self.onmessage = (ev: MessageEvent) => {
           references: msg.references,
         };
         const res = await callWasmJson(buildPayloadWithCharts(envelope, needed), false, false);
-        self.postMessage({ id: msg.id, ok: true, res: res.candidates });
+        const wasCancelled = activeCancelled || cancelledJobIds.delete(msg.id);
+        activeJobId = 0;
+        activeCancelled = false;
+        if (wasCancelled) {
+          self.postMessage({ id: msg.id, ok: false, cancelled: true, error: 'Cancelled' });
+        } else {
+          self.postMessage({ id: msg.id, ok: true, res: res.candidates });
+        }
       } else if (msg.op === 'sectionMetrics') {
         const envelope = {
           op: 'sectionMetrics',
@@ -273,7 +301,14 @@ self.onmessage = (ev: MessageEvent) => {
           request: msg.request,
         };
         const res = await callWasmJson(buildPayloadWithCharts(envelope, needed), false, false);
-        self.postMessage({ id: msg.id, ok: true, res: res.metrics });
+        const wasCancelled = activeCancelled || cancelledJobIds.delete(msg.id);
+        activeJobId = 0;
+        activeCancelled = false;
+        if (wasCancelled) {
+          self.postMessage({ id: msg.id, ok: false, cancelled: true, error: 'Cancelled' });
+        } else {
+          self.postMessage({ id: msg.id, ok: true, res: res.metrics });
+        }
       } else if (msg.op === 'evaluate') {
         const envelope = {
           op: 'evaluateAll',
@@ -281,16 +316,25 @@ self.onmessage = (ev: MessageEvent) => {
           request: msg.request,
         };
         const res = await callWasmJson(buildPayloadWithCharts(envelope, needed), false, false);
-        self.postMessage({ id: msg.id, ok: true, res: res.evaluations });
+        const wasCancelled = activeCancelled || cancelledJobIds.delete(msg.id);
+        activeJobId = 0;
+        activeCancelled = false;
+        if (wasCancelled) {
+          self.postMessage({ id: msg.id, ok: false, cancelled: true, error: 'Cancelled' });
+        } else {
+          self.postMessage({ id: msg.id, ok: true, res: res.evaluations });
+        }
       }
     } catch (err) {
+      const wasCancelled = activeCancelled || cancelledJobIds.delete(msg.id);
       activeJobId = 0;
       activeCancelled = false;
       onProgress = null;
       self.postMessage({
         id: msg.id,
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        cancelled: wasCancelled,
+        error: wasCancelled ? 'Cancelled' : err instanceof Error ? err.message : String(err),
       });
     }
   });

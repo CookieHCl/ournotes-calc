@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Crown, Info, Layers, Loader2, Pin, RotateCcw, TrendingUp, X } from 'lucide-react';
+import { Check, Crown, Info, Layers, Loader2, Pin, RotateCcw, Square, TrendingUp, X } from 'lucide-react';
 import { haneokaAssetUrl, pickLocalized } from '../haneoka/api';
 import { computeDeckDiff } from '../haneoka/defaults';
 import {
@@ -59,6 +59,7 @@ interface RuleDetailModalProps {
   ) => void;
   onRunStage3: (targetJustSnapCount?: number) => void;
   onOpenSettings: () => void;
+  onStopRule?: () => void;
   onRecalculate: () => void;
 }
 
@@ -105,8 +106,14 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
   onFullGrowthMember,
   onRunStage3,
   onOpenSettings,
+  onStopRule,
   onRecalculate,
 }) => {
+  const isRuleActive =
+    result.status === 'running' ||
+    result.status === 'queued' ||
+    result.sweepStatus === 'running' ||
+    result.growthStatus === 'running';
   const band = catalog.bands[String(result.bandId)];
   const bandName = band ? pickLocalized(band.bandName, `Band ${result.bandId}`) : `Band ${result.bandId}`;
   const missionMeta = MISSION_ORDER.find((m) => m.key === result.mission)!;
@@ -1321,12 +1328,29 @@ export const RuleDetailModal: React.FC<RuleDetailModalProps> = ({
         </div>
 
         <div className="modal-foot">
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button className="btn btn--sm" onClick={onOpenSettings}>
               세부 규칙 설정
             </button>
-            <button className="btn btn--primary btn--sm" onClick={onRecalculate}>
-              이 규칙 다시 계산
+            {isRuleActive && onStopRule && (
+              <button
+                className="btn btn--danger btn--sm"
+                title="진행 중인 다른 규칙은 유지하고 이 규칙 계산만 중단합니다"
+                onClick={onStopRule}
+              >
+                <Square size={12} /> 이 규칙 중단
+              </button>
+            )}
+            <button
+              className="btn btn--primary btn--sm"
+              title={
+                isRuleActive
+                  ? '진행 중인 다른 규칙은 유지하고, 이 규칙의 기존 계산을 취소한 뒤 1단계부터 다시 계산합니다'
+                  : '진행 중인 다른 규칙을 유지하고 이 규칙을 대기열에 추가해 계산합니다'
+              }
+              onClick={onRecalculate}
+            >
+              {isRuleActive ? '처음부터 다시 계산' : '이 규칙 다시 계산'}
             </button>
           </div>
           <button className="btn btn--sm" onClick={onClose}>
